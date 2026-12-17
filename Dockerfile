@@ -10,6 +10,13 @@ RUN npm run build
 FROM python:3.12-slim
 WORKDIR /app
 
+# Pull in Debian security fixes the base image hasn't been rebuilt with yet. The
+# CI scan fails on any FIXABLE HIGH/CRITICAL finding, and the slim base often
+# lags the Debian security archive by days (glibc, openssl, zstd, shadow).
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
+
 # Build identity ("which build am I running") — CI passes the commit SHA and a
 # build timestamp; these become env vars the backend reads for the About page.
 # Defaults keep local `docker build` sensible when the args aren't supplied.
