@@ -474,6 +474,8 @@ export const getAccounts = () => fetch("/api/engine/accounts").then((r) => handl
 
 export interface StrategyPnl {
   mode: string;
+  // Every book (shadow / paper / live) with trades in this account scope.
+  modes: string[];
   realized_total: number;
   // Open positions marked to live quotes. Separate from realized on purpose —
   // one is money you have, the other is money you might.
@@ -500,13 +502,17 @@ export interface StrategyPnlDaily {
   days: string[];
   strategies: { strategy_id: number; name: string; values: number[]; total: number }[];
 }
-export const getStrategyPnl = (account?: string) =>
-  fetch(`/api/engine/strategy-pnl${account ? `?account=${encodeURIComponent(account)}` : ""}`).then((r) =>
-    handle<StrategyPnl>(r),
-  );
-export const getStrategyPnlDaily = (days = 30, account?: string) => {
+export const getStrategyPnl = (account?: string, mode?: string) => {
+  const qs = new URLSearchParams();
+  if (account) qs.set("account", account);
+  if (mode) qs.set("mode", mode);
+  const q = qs.toString();
+  return fetch(`/api/engine/strategy-pnl${q ? `?${q}` : ""}`).then((r) => handle<StrategyPnl>(r));
+};
+export const getStrategyPnlDaily = (days = 30, account?: string, mode?: string) => {
   const qs = new URLSearchParams({ days: String(days) });
   if (account) qs.set("account", account);
+  if (mode) qs.set("mode", mode);
   return fetch(`/api/engine/strategy-pnl-daily?${qs}`).then((r) => handle<StrategyPnlDaily>(r));
 };
 
@@ -1280,6 +1286,7 @@ export function liquidateAll(includeOrphans = false) {
     handle<{
       ok: boolean;
       mode: "full" | "qt_only";
+      books: string[];
       positions_closed: number;
       trades_reconciled: number;
       orphans_cleared: string[];

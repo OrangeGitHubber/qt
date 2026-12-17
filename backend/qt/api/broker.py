@@ -14,9 +14,8 @@ from fastapi import APIRouter, Body, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from qt.api.market import require_client
 from qt.broker.factory import get_client
-from qt.broker.alpaca import AlpacaClient, AlpacaError
+from qt.broker.alpaca import AlpacaClient
 from qt.db import get_session
 from qt.models import AuditLog, Trade
 
@@ -39,6 +38,19 @@ def _norm(symbol: str) -> str:
     return symbol.replace("/", "").upper()
 
 
+def _failed_book(mode: str, why: str) -> dict:
+    """A book the broker would not let us flatten. Reported, never raised: one
+    account failing must not stop the other being flattened."""
+    return {
+        "book": mode,
+        "positions_closed": 0,
+        "trades_reconciled": 0,
+        "orphans_cleared": [],
+        "orphans_left": [],
+        "errors": [f"[{mode}] {why}"],
+    }
+
+
 async def _liquidate_one_book(
     session: Session,
     client: AlpacaClient,
@@ -58,8 +70,8 @@ async def _liquidate_one_book(
     """
     try:
         raw = await client.list_positions()
-    except AlpacaError as exc:
-        raise HTTPException(status_code=502, detail=f"Could not read positions ({exc.status_code}): {exc}")
+    except Exception as exc:  # noqa: BLE001 — AlpacaError or network; reported, never raised
+        return _failed_book(mode, f"could not read positions: {exc}")
 
     # Index broker positions by the normalized symbol.
     pos_by_norm: dict[str, dict] = {}
@@ -83,12 +95,16 @@ async def _liquidate_one_book(
     tracked_norms = {_norm(t.symbol) for t in open_trades}
     errors: list[str] = []
     positions_closed = 0
+    # Trades whose sell FAILED stay open. Marking them closed anyway (which this
+    # loop used to do) records a flat book while the position is still held,
+    # with its stop no longer watched because the trade reads as closed.
+    failed_ids: set[int] = set()
 
     if body.include_orphans:
         try:
             results = await client.close_all_positions(cancel_orders=True)
-        except AlpacaError as exc:
-            raise HTTPException(status_code=502, detail=f"Liquidation failed ({exc.status_code}): {exc}")
+        except Exception as exc:  # noqa: BLE001 — reported, never raised
+            return _failed_book(mode, f"liquidation failed: {exc}")
         positions_closed = len(results) if isinstance(results, list) else 0
         orphans_cleared = sorted(p["symbol"] for n, p in pos_by_norm.items() if n not in tracked_norms)
         orphans_left: list[str] = []
@@ -103,14 +119,19 @@ async def _liquidate_one_book(
             try:
                 await client.close_position(pos["symbol"], qty=qty_to_close)
                 positions_closed += 1
-            except AlpacaError as exc:
+            except Exception as exc:  # noqa: BLE001 — AlpacaError or network
                 errors.append(f"{t.symbol}: {exc}")
+                failed_ids.add(t.id)
         orphans_cleared = []
         orphans_left = sorted(p["symbol"] for n, p in pos_by_norm.items() if n not in tracked_norms)
 
-    # Reconcile QT's open trades to closed (both modes) at the last known price;
-    # fall back to entry price (zero P&L) rather than inventing a number.
+    # Reconcile QT's open trades to closed at the last known price; fall back to
+    # entry price (zero P&L) rather than inventing a number.
+    reconciled = 0
     for t in open_trades:
+        if t.id in failed_ids:
+            continue
+        reconciled += 1
         pos = pos_by_norm.get(_norm(t.symbol))
         exit_price = (pos["price"] if pos else 0.0) or t.entry_price or 0.0
         t.status = "closed"
@@ -123,7 +144,7 @@ async def _liquidate_one_book(
     return {
         "book": mode,
         "positions_closed": positions_closed,
-        "trades_reconciled": len(open_trades),
+        "trades_reconciled": reconciled,
         "orphans_cleared": orphans_cleared,
         "orphans_left": orphans_left,
         "errors": [f"[{mode}] {e}" for e in errors],
@@ -134,7 +155,6 @@ async def _liquidate_one_book(
 async def liquidate(
     body: LiquidateBody = Body(default=LiquidateBody()),
     session: Session = Depends(get_session),
-    client: AlpacaClient = Depends(require_client),
 ) -> dict:
     """Flatten holdings and mark the engine's open trades closed. By default this
     closes ONLY the positions QT tracks (by exact quantity, so a co-existing bot's
@@ -144,25 +164,49 @@ async def liquidate(
     EVERY ORDER-PLACING BOOK, each through its own client. This is the panic
     button, so "flatten everything" has to mean everything — a version that
     silently skipped the live account would be worse than one that did nothing,
-    because it would report success. A book with no credentials stored has no
-    positions to flatten and is skipped.
+    because it would report success.
+
+    LIVE FIRST, and one book's failure never stops the other. Paper used to go
+    first and any broker error in it raised a 502 that skipped the live book
+    entirely — the real-money positions stayed open while the button looked
+    like it had run. Each book's journal changes are committed as soon as that
+    book is done, so a later failure cannot roll back sells that already
+    happened at the broker.
+
+    A book with no credentials is skipped — but if it still has open trades in
+    QT that is reported as an error, because those positions were NOT flattened.
 
     Shadow is untouched: those trades are hypothetical and correspond to no
     broker position.
     """
+    clients = {mode: get_client(session, mode) for mode in ("live", "paper")}
+    if all(c is None for c in clients.values()):
+        raise HTTPException(status_code=409, detail="Alpaca is not configured yet — finish setup first.")
+
     now = datetime.now(timezone.utc)
     books: list[dict] = []
-    for mode in ("paper", "live"):
-        mode_client = client if mode == "paper" else get_client(session, mode)
+    unreachable: list[str] = []
+    for mode in ("live", "paper"):
+        mode_client = clients[mode]
         if mode_client is None:
+            stranded = (
+                session.query(Trade.id)
+                .filter(Trade.status == "open", Trade.mode == mode)
+                .count()
+            )
+            if stranded:
+                unreachable.append(
+                    f"[{mode}] {stranded} open trade(s) NOT flattened — no {mode} keys are stored"
+                )
             continue
         books.append(await _liquidate_one_book(session, mode_client, mode, body, now))
+        session.commit()
 
     positions_closed = sum(b["positions_closed"] for b in books)
     trades_reconciled = sum(b["trades_reconciled"] for b in books)
     orphans_cleared = sorted({s for b in books for s in b["orphans_cleared"]})
     orphans_left = sorted({s for b in books for s in b["orphans_left"]})
-    errors = [e for b in books for e in b["errors"]]
+    errors = unreachable + [e for b in books for e in b["errors"]]
 
     scope = "whole account" if body.include_orphans else "QT holdings only"
     touched = ", ".join(b["book"] for b in books) or "none"
@@ -170,6 +214,8 @@ async def liquidate(
         f"Manual liquidation ({scope}, books: {touched}): closed {positions_closed} "
         f"position(s), reconciled {trades_reconciled} engine trade(s)."
     )
+    if errors:
+        msg += f" {len(errors)} PROBLEM(S) — some positions may still be open: {'; '.join(errors)}"
     detail = f"orphans_cleared={orphans_cleared} orphans_left={orphans_left} errors={errors}"
     session.add(AuditLog(category="broker", message=msg, detail=detail))
     extra = ""
@@ -182,7 +228,7 @@ async def liquidate(
     await notify.slack_cat(session, "reconciliation", f":rotating_light: {msg}{extra}")
 
     return {
-        "ok": True,
+        "ok": not errors,
         "mode": "full" if body.include_orphans else "qt_only",
         "books": [b["book"] for b in books],
         "positions_closed": positions_closed,

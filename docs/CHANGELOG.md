@@ -3,6 +3,24 @@
 Newest first. Each phase links to the technical details in
 [how-it-works.md](how-it-works.md) and the reasoning in [decisions.md](decisions.md).
 
+## Nine ways the live book could be left unwatched, mislabelled or unreachable (2026-12-17)
+
+A review of the live-mode series found places where live positions could end up
+with nothing managing them while paper looked fine. All nine are fixed, each with
+a test that was shown to fail without its fix.
+
+| what | before | now |
+|---|---|---|
+| **Force-close** a live position | sold through the **paper** client — the live position stayed open at Alpaca | sells through the trade's own account; refuses if that account's keys aren't stored |
+| **Lowering the master** below live | stopped exit management for open live trades, so stops went unwatched | the master caps what may **open**; exits and reconciliation keep running for every book with open positions. Only `off` stops everything |
+| **Panic button** | paper first, and any paper error (502) skipped live entirely; trades were marked closed even when their sell failed | **live first**; each book's failure is reported, not raised; a trade whose sell failed stays open; each book is committed as soon as it's done; answers `ok: false` and lists every problem; the Settings note says "INCOMPLETE" |
+| **Deleting live keys** with live positions open | silently orphaned them, and liquidate still said ok | answers 409 with the count; `?force=true` removes them anyway (audit-logged) |
+| **No paper keys** | the tick returned early, so live trades got no exits; liquidate answered 409 | the clock comes from whichever account has keys; liquidate runs with live keys alone, and open trades in a book with no keys are reported |
+| **Account tag** on live trades | stamped with the **paper** account number, so live trades showed on the paper equity chart | a separate `live_account_id`, read from the live account; the scoreboard markers show paper trades only; "current account" views include both accounts |
+| **Strategy P&L / daily + weekly Slack summaries** | only the master switch's book — with the master on live, every paper strategy disappeared | P&L takes `?mode=` and lists the books with trades (Dashboard shows a book switch); summaries have one section per active book |
+| **Dashboard LIVE button** | only confirmed for paper, so switching to live always failed with "Confirm to proceed" | asks the server, shows its warning (real money for live) and resends with the confirmation |
+| **Paper track record** before going live | counted every paper trade the strategy ever made, so an edited config could go live at once | counts only trades made with the **current** settings; cosmetic changes (name, notes) don't reset it |
+
 ## "Not paper" meant "don't touch the broker". With live, it means the opposite (2026-08-10)
 
 **Step three of live trading**, and the sharp one. Across the codebase, "does

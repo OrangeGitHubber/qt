@@ -157,12 +157,30 @@ async def test_reconciliation_never_touches_shadow(both_books):
     assert "shadow" not in await _reconcile_modes()
 
 
-async def test_the_master_switch_stops_reconciliation_reaching_a_broker(both_books):
-    """The ceiling applies here too: "stop touching the broker" must not still
-    be calling list_positions on two accounts."""
+async def test_a_cooled_book_with_nothing_open_is_not_reconciled(both_books):
+    """With the master at shadow and nothing open, there is nothing at a broker
+    worth checking — don't call list_positions on two accounts for nothing."""
     with session_scope() as s:
         set_setting(s, "engine_mode", "shadow")
+        s.query(Trade).filter(Trade.status == "open").delete(synchronize_session=False)
     assert await _reconcile_modes() == []
+
+
+async def test_a_cooled_book_with_open_trades_is_still_reconciled(both_books):
+    """Lowering the master is a brake on new entries. A live book that still
+    holds positions is exactly where a missed exit costs real money, so it keeps
+    being reconciled."""
+    with session_scope() as s:
+        set_setting(s, "engine_mode", "shadow")
+        s.query(Trade).filter(Trade.status == "open").delete(synchronize_session=False)
+        sid = s.query(Strategy.id).first()[0]
+        s.add(Trade(strategy_id=sid, mode="live", symbol="RCL", asset_class="stock",
+                    qty=1, notional=100, status="open", entry_price=100.0))
+    try:
+        assert await _reconcile_modes() == ["live"]
+    finally:
+        with session_scope() as s:
+            s.query(Trade).filter(Trade.symbol == "RCL").delete(synchronize_session=False)
 
 
 async def test_master_off_reconciles_nothing(both_books):
@@ -236,7 +254,9 @@ def test_liquidation_closes_each_book_with_its_own_client(client, both_books):
                 patch.object(AlpacaClient, "close_position", _close_position):
             r = client.post("/api/broker/liquidate", json={"include_orphans": False})
         assert r.status_code == 200, r.text
-        assert r.json()["books"] == ["paper", "live"], r.json()
+        # LIVE FIRST: if anything goes wrong part-way, the real money is the
+        # book that has already been flattened.
+        assert r.json()["books"] == ["live", "paper"], r.json()
 
         # THE ASSERTION THAT MATTERS, and the one this test was missing: each
         # position was closed through ITS OWN account. Without it the test passed

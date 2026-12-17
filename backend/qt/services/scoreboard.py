@@ -106,15 +106,21 @@ def _trades_by_day(session: Session, days: list[str], account: str | None) -> di
     an evening trade on the wrong day and quietly mis-attribute it.
 
     Scoped to the same account as the equity line for the same reason the line is
-    — another account's trades under this account's curve would be fiction. Shadow
-    trades are excluded: they never touched the equity being plotted.
+    — another account's trades under this account's curve would be fiction. Only
+    PAPER trades are shown: shadow never touched the equity being plotted, and
+    live trades belong to a different account's equity.
     """
     if not days:
         return {}
     names = dict(session.query(Strategy.id, Strategy.name).all())
     rows = (
         session.query(Trade)
-        .filter(Trade.mode != "shadow", Trade.status != "rejected")
+        # PAPER only. The equity being plotted is the paper account's (every
+        # snapshot is taken through the paper client), so a live trade under
+        # it is fiction — and filtering on the account tag alone missed the
+        # live trades that were stamped with the paper number before
+        # factory.account_tag existed.
+        .filter(Trade.mode == "paper", Trade.status != "rejected")
         .filter((Trade.entry_at.isnot(None)) | (Trade.exit_at.isnot(None)))
         .all()
     )

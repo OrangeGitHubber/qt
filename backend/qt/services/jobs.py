@@ -34,6 +34,28 @@ def _strategy_breakdown_lines(session, mode: str, since: datetime) -> str:
     )
 
 
+# Summary sections are listed coolest-first so the order never changes.
+_BOOK_ORDER = ("shadow", "paper", "live")
+
+
+def _books_with_activity(session, since: datetime) -> list[str]:
+    """Every book (trade mode) that opened or closed a trade since `since`, or
+    still holds an open position — in a fixed order."""
+    from sqlalchemy import or_
+
+    rows = (
+        session.query(Trade.mode)
+        .filter(
+            Trade.status != "rejected",
+            or_(Trade.status == "open", Trade.entry_at >= since, Trade.exit_at >= since),
+        )
+        .distinct()
+        .all()
+    )
+    present = {m for (m,) in rows if m}
+    return [b for b in _BOOK_ORDER if b in present] + sorted(present - set(_BOOK_ORDER))
+
+
 async def sync_assets(force: bool = False) -> None:
     """Refresh the symbol directory when empty or stale (>24h)."""
     try:
@@ -84,9 +106,15 @@ async def reconcile_open_trades() -> None:
             for run_as in ("paper", "live"):
                 if not places_orders(run_as):
                     continue
-                # The master switch is a ceiling here too: with it at shadow,
-                # reconciliation must not reach for a broker either.
-                if effective_mode(master, run_as) != run_as:
+                # The master switch is a ceiling on what may OPEN, not on
+                # watching what is already open. A book the master has cooled
+                # is reconciled only while it still holds open trades — that is
+                # exactly when an unnoticed orphan or missed exit costs money.
+                if effective_mode(master, run_as) != run_as and not (
+                    session.query(Trade.id)
+                    .filter(Trade.mode == run_as, Trade.status == "open")
+                    .first()
+                ):
                     continue
                 client = get_client(session, run_as)
                 if client is None:
@@ -339,7 +367,7 @@ async def daily_summary() -> None:
                 return
             if not notify.category_enabled(session, "daily_summary"):
                 return  # user opted out of daily summaries
-            client = get_client(session)
+            client = get_client(session) or get_client(session, "live")
             # Skip the summary on days the market didn't trade (holidays). The
             # fixed 16:10 ET cron would otherwise post a meaningless "0 opened,
             # 0 closed" on every holiday. Half-days are fine: 16:10 is well past
@@ -355,27 +383,37 @@ async def daily_summary() -> None:
                 except Exception:
                     log.warning("daily summary: calendar check failed, posting anyway")
             today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-            closed = (
-                session.query(func.count(Trade.id), func.coalesce(func.sum(Trade.pnl), 0.0))
-                .filter(Trade.mode == mode, Trade.status == "closed", Trade.exit_at >= today)
-                .one()
-            )
-            opened = (
-                session.query(func.count(Trade.id))
-                .filter(Trade.mode == mode, Trade.entry_at >= today, Trade.status != "rejected")
-                .scalar()
-            )
-            open_now = (
-                session.query(func.count(Trade.id))
-                .filter(Trade.mode == mode, Trade.status == "open")
-                .scalar()
-            )
-            text = (
-                f":newspaper: *QT daily summary* ({mode}): opened {opened}, closed {closed[0]} "
-                f"for *${closed[1]:,.2f}* realized P&L; {open_now} position(s) still open."
-            )
-            if notify.category_enabled(session, "strategy_breakdown"):
-                text += _strategy_breakdown_lines(session, mode, today)
+            # ONE SECTION PER BOOK. Modes are per strategy, so the master switch
+            # says nothing about which book traded today: with the master on
+            # live (required for any live trading) the paper strategies are
+            # still trading, and reporting only `mode` made them vanish.
+            sections: list[str] = []
+            for book in _books_with_activity(session, today):
+                closed = (
+                    session.query(func.count(Trade.id), func.coalesce(func.sum(Trade.pnl), 0.0))
+                    .filter(Trade.mode == book, Trade.status == "closed", Trade.exit_at >= today)
+                    .one()
+                )
+                opened = (
+                    session.query(func.count(Trade.id))
+                    .filter(Trade.mode == book, Trade.entry_at >= today, Trade.status != "rejected")
+                    .scalar()
+                )
+                open_now = (
+                    session.query(func.count(Trade.id))
+                    .filter(Trade.mode == book, Trade.status == "open")
+                    .scalar()
+                )
+                line = (
+                    f"*{book}*: opened {opened}, closed {closed[0]} for *${closed[1]:,.2f}* "
+                    f"realized P&L; {open_now} position(s) still open."
+                )
+                if notify.category_enabled(session, "strategy_breakdown"):
+                    line += _strategy_breakdown_lines(session, book, today)
+                sections.append(line)
+            if not sections:
+                sections.append(f"*{mode}*: opened 0, closed 0 for *$0.00* realized P&L; 0 position(s) still open.")
+            text = ":newspaper: *QT daily summary*\n" + "\n".join(sections)
             await notify.slack(session, text)
     except Exception:
         log.exception("daily summary failed")
@@ -394,23 +432,30 @@ async def weekly_summary() -> None:
             if not notify.category_enabled(session, "weekly_summary"):
                 return
             since = datetime.now(timezone.utc) - timedelta(days=7)
-            n, pnl = (
-                session.query(func.count(Trade.id), func.coalesce(func.sum(Trade.pnl), 0.0))
-                .filter(Trade.mode == mode, Trade.status == "closed", Trade.exit_at >= since)
-                .one()
-            )
-            wins = (
-                session.query(func.count(Trade.id))
-                .filter(Trade.mode == mode, Trade.status == "closed", Trade.exit_at >= since, Trade.pnl > 0)
-                .scalar()
-            )
-            win_rate = f"{round(wins / n * 100)}%" if n else "—"
-            text = (
-                f":calendar: *QT weekly summary* ({mode}): {n} trade(s) closed in the last 7 days "
-                f"for *${pnl:,.2f}* realized P&L · win rate {win_rate}."
-            )
-            if notify.category_enabled(session, "strategy_breakdown"):
-                text += _strategy_breakdown_lines(session, mode, since)
+            # One section per book — see daily_summary.
+            sections: list[str] = []
+            for book in _books_with_activity(session, since):
+                n, pnl = (
+                    session.query(func.count(Trade.id), func.coalesce(func.sum(Trade.pnl), 0.0))
+                    .filter(Trade.mode == book, Trade.status == "closed", Trade.exit_at >= since)
+                    .one()
+                )
+                wins = (
+                    session.query(func.count(Trade.id))
+                    .filter(Trade.mode == book, Trade.status == "closed", Trade.exit_at >= since, Trade.pnl > 0)
+                    .scalar()
+                )
+                win_rate = f"{round(wins / n * 100)}%" if n else "—"
+                line = (
+                    f"*{book}*: {n} trade(s) closed in the last 7 days "
+                    f"for *${pnl:,.2f}* realized P&L · win rate {win_rate}."
+                )
+                if notify.category_enabled(session, "strategy_breakdown"):
+                    line += _strategy_breakdown_lines(session, book, since)
+                sections.append(line)
+            if not sections:
+                sections.append(f"*{mode}*: 0 trade(s) closed in the last 7 days for *$0.00* realized P&L · win rate —.")
+            text = ":calendar: *QT weekly summary*\n" + "\n".join(sections)
             await notify.slack(session, text)
     except Exception:
         log.exception("weekly summary failed")

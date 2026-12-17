@@ -284,9 +284,15 @@ export default function Settings() {
         : res.orphans_left.length
           ? `; left ${res.orphans_left.length} untracked position(s) alone`
           : "";
-      setNote(
-        `Liquidated: closed ${res.positions_closed} position(s), reconciled ${res.trades_reconciled} open trade(s)${tail}.`,
-      );
+      const summary = `closed ${res.positions_closed} position(s), reconciled ${res.trades_reconciled} open trade(s)${tail}`;
+      if (res.errors.length) {
+        // Not a success: something was NOT flattened. Say so loudly, with
+        // each problem, rather than a green "Liquidated" line.
+        setNote(`Liquidation INCOMPLETE — ${summary}. Problems: ${res.errors.join("; ")}`);
+        setNoteIsError(true);
+      } else {
+        setNote(`Liquidated: ${summary}.`);
+      }
     } catch (err) {
       setNote((err as Error).message);
       setNoteIsError(true);

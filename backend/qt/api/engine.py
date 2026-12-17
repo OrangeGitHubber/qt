@@ -38,8 +38,19 @@ def _account_conditions(account: str | None, session: Session) -> list:
     if account == "untagged":
         return [Trade.account_id.is_(None)]
     if account is None:
-        account = get_setting(session, "current_account_id")
-    return [Trade.account_id == account] if account else []
+        # "Current" means BOTH current books: the paper account and, when one is
+        # known, the live account. Live trades are tagged with the live account
+        # number (factory.account_tag), so scoping to the paper number alone
+        # would hide every live position — including from the force-exit list.
+        # No paper account known yet means no filter at all, as before.
+        books = [get_setting(session, "current_account_id")]
+        if not books[0]:
+            return []
+        live_acct = get_setting(session, "live_account_id")
+        if live_acct:
+            books.append(live_acct)
+        return [Trade.account_id.in_(books)]
+    return [Trade.account_id == account]
 
 
 @router.get("/accounts")
@@ -47,9 +58,11 @@ def accounts(session: Session = Depends(get_session)) -> dict:
     """Broker accounts present in the trade history, for the journal / P&L account
     selector. `current` is the one new trades are tagged with."""
     current = get_setting(session, "current_account_id")
+    live = get_setting(session, "live_account_id")
     rows = session.query(Trade.account_id, func.count(Trade.id)).group_by(Trade.account_id).all()
     out = [
-        {"id": acct, "trades": int(n), "is_current": acct == current, "untagged": acct is None}
+        {"id": acct, "trades": int(n), "is_current": acct is not None and acct in (current, live),
+         "is_live": acct is not None and acct == live, "untagged": acct is None}
         for acct, n in rows
     ]
     out.sort(key=lambda a: (not a["is_current"], a["untagged"], -a["trades"]))
@@ -433,9 +446,15 @@ async def force_close_position(trade_id: int, session: Session = Depends(get_ses
         session.add(AuditLog(category="engine", message=f"Force-closed shadow position {trade.symbol}"))
         return {"ok": True, "symbol": trade.symbol, "mode": trade.mode}
 
-    client = get_client(session)
+    # THE TRADE'S OWN BOOK. A live position is held by the live account; selling
+    # it through the paper client would sell a paper lot (or nothing) and leave
+    # the real position open at Alpaca.
+    client = get_client(session, trade.mode)
     if client is None:
-        raise HTTPException(status_code=503, detail="Alpaca isn't configured — can't place the sell order.")
+        raise HTTPException(
+            status_code=503,
+            detail=f"No {trade.mode} Alpaca keys are stored — can't place the sell order.",
+        )
 
     from qt.api.strategies import _snapshot_price
     from qt.services import execution
@@ -574,6 +593,24 @@ async def get_scoreboard(
     return scoreboard.series(session, account=None if account in ("", "current") else account)
 
 
+_BOOKS = ("shadow", "paper", "live")
+
+
+def _pick_book(mode: str | None, session: Session) -> str:
+    """The book a P&L view shows: the one asked for, else the master's mode."""
+    asked = (mode or "").strip().lower()
+    return asked if asked in _BOOKS else get_mode(session)
+
+
+def _books_present(session: Session, acct: list) -> list[str]:
+    """Books with any non-rejected trade in this account scope, coolest first."""
+    present = {
+        m for (m,) in session.query(Trade.mode)
+        .filter(Trade.status != "rejected", *acct).distinct().all()
+    }
+    return [b for b in _BOOKS if b in present]
+
+
 async def _unrealized_by_strategy(
     session: Session, mode: str, acct: list
 ) -> tuple[dict[int, float], dict[int, int]]:
@@ -596,7 +633,8 @@ async def _unrealized_by_strategy(
         return {}, {}
     unpriced: dict[int, int] = {}
     pnl: dict[int, float] = {}
-    client = get_client(session)
+    # Quotes only — the market-data feed is the same whichever account asks.
+    client = get_client(session) or get_client(session, "live")
     snaps: dict = {}
     if client is not None:
         stock_syms = sorted({t.symbol for t in trades if t.asset_class == "stock"})
@@ -618,7 +656,9 @@ async def _unrealized_by_strategy(
 
 
 @router.get("/strategy-pnl")
-async def strategy_pnl(account: str | None = None, session: Session = Depends(get_session)) -> dict:
+async def strategy_pnl(
+    account: str | None = None, mode: str | None = None, session: Session = Depends(get_session)
+) -> dict:
     """Per-strategy P&L in the active mode — the exact breakdown the aggregate
     scoreboard hides.
 
@@ -627,9 +667,14 @@ async def strategy_pnl(account: str | None = None, session: Session = Depends(ge
     only as good as this instant's prices — the two are reported separately and
     never added together for you, because one is money you have and the other is
     money you might. Scoped to the current account by default (pass account=all /
-    a specific id / untagged)."""
-    mode = get_mode(session)
+    a specific id / untagged).
+
+    `mode` picks the BOOK (shadow / paper / live). Modes are per strategy, so the
+    master switch is only the default — with it on live, the paper strategies
+    are still trading and must stay one click away. `modes` lists every book
+    with trades in this account scope so the UI can offer exactly those."""
     acct = _account_conditions(account, session)
+    mode = _pick_book(mode, session)
     win = func.sum(case((Trade.pnl > 0, 1), else_=0))
     rows = (
         session.query(Trade.strategy_id, func.coalesce(func.sum(Trade.pnl), 0.0),
@@ -679,6 +724,7 @@ async def strategy_pnl(account: str | None = None, session: Session = Depends(ge
     unrealized_total = round(sum(v for v in unreal.values()), 2)
     return {
         "mode": mode,
+        "modes": _books_present(session, acct),
         "realized_total": realized_total,
         "unrealized_total": unrealized_total,
         # How many open positions carry no live mark, account-wide. Non-zero means
@@ -689,13 +735,17 @@ async def strategy_pnl(account: str | None = None, session: Session = Depends(ge
 
 
 @router.get("/strategy-pnl-daily")
-def strategy_pnl_daily(days: int = 30, account: str | None = None, session: Session = Depends(get_session)) -> dict:
+def strategy_pnl_daily(
+    days: int = 30, account: str | None = None, mode: str | None = None,
+    session: Session = Depends(get_session),
+) -> dict:
     """Per-strategy realized P&L bucketed by day (active mode) for a stacked
     daily-contribution chart. Derived from closed trades grouped by exit DATE ×
     strategy — no snapshot storage needed. Realized only; a day with no closed
     trades simply doesn't appear. `days` is the lookback window; days <= 0 means
-    all time (no cutoff). Scoped to the current account by default."""
-    mode = get_mode(session)
+    all time (no cutoff). Scoped to the current account by default. `mode`
+    picks the book, as for /strategy-pnl."""
+    mode = _pick_book(mode, session)
     filters = [Trade.mode == mode, Trade.status == "closed", Trade.exit_at.isnot(None)]
     filters += _account_conditions(account, session)
     if days > 0:

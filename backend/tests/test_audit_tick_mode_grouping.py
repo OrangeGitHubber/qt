@@ -172,15 +172,17 @@ async def test_exits_run_for_an_open_trade_whose_strategy_was_demoted(world):
     assert "paper" in exit_modes, exit_modes
 
 
-async def test_exits_do_not_run_for_a_book_the_master_has_cooled(world):
-    """The master switch has to hold on the exit side too, or "stop touching the
-    broker" would still place sell orders."""
+async def test_exits_still_run_for_a_book_the_master_has_cooled(world):
+    """The master is a ceiling on what may OPEN, not on minding what is open.
+    Lowering it as a brake used to stop the stops too, so an open position fell
+    through its stop with nothing selling it. Entries are cooled; exits are not."""
     _strategy("shadow", "s")
     _open_trade("paper")
     with session_scope() as s:
         set_setting(s, "engine_mode", "shadow")
-    _, exit_modes = await _run_tick()
-    assert "paper" not in exit_modes, exit_modes
+    entry_calls, exit_modes = await _run_tick()
+    assert "paper" in exit_modes, exit_modes
+    assert "paper" not in entry_calls, entry_calls
 
 
 async def test_each_mode_gets_at_most_one_exit_pass(world):

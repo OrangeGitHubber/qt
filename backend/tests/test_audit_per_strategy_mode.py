@@ -266,11 +266,17 @@ def _paper_history(sid: int, n: int, days_ago: int) -> None:
 
     from qt.models import Trade
 
+    from qt.services.engine import _latest_version_id
+
     start = datetime.now(timezone.utc) - timedelta(days=days_ago)
     with session_scope() as s:
+        # Stamped with the strategy's current config version, the way the engine
+        # stamps every trade it opens.
+        version_id = _latest_version_id(s, sid)
         for i in range(n):
             s.add(Trade(
-                strategy_id=sid, mode="paper", symbol="AAA", asset_class="stock",
+                strategy_id=sid, config_version_id=version_id,
+                mode="paper", symbol="AAA", asset_class="stock",
                 qty=1, notional=100, status="closed", entry_price=100.0,
                 exit_price=101.0, pnl=1.0, entry_at=start + timedelta(hours=i),
                 exit_at=start + timedelta(hours=i + 1),
@@ -354,12 +360,16 @@ def test_the_gate_does_not_require_the_record_to_be_PROFITABLE(client):
     from qt.api.strategies import LIVE_MIN_CLOSED_TRADES, LIVE_MIN_DAYS_RUNNING
     from qt.models import Trade
 
+    from qt.services.engine import _latest_version_id
+
     sid = _create(client, "loser")
     start = datetime.now(timezone.utc) - timedelta(days=LIVE_MIN_DAYS_RUNNING + 1)
     with session_scope() as s:
+        version_id = _latest_version_id(s, sid)
         for i in range(LIVE_MIN_CLOSED_TRADES):
             s.add(Trade(
-                strategy_id=sid, mode="paper", symbol="AAA", asset_class="stock",
+                strategy_id=sid, config_version_id=version_id,
+                mode="paper", symbol="AAA", asset_class="stock",
                 qty=1, notional=100, status="closed", entry_price=100.0,
                 exit_price=50.0, pnl=-50.0, entry_at=start, exit_at=start,
             ))

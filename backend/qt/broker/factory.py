@@ -94,3 +94,19 @@ def live_credentials_stored(session: Session) -> bool:
         security.get_secret(session, LIVE_SECRET_KEY_ID)
         and security.get_secret(session, LIVE_SECRET_KEY_SECRET)
     )
+
+
+def account_tag(session: Session, mode: str | None) -> str | None:
+    """The broker account number a NEW trade in `mode` should be stamped with.
+
+    Each order-placing book lives in its own Alpaca account, so a live trade is
+    tagged with the LIVE account number and everything else with the current
+    paper one. Tagging live trades with the paper number (which is what reading
+    `current_account_id` everywhere did) put real-money trades on the paper
+    account's equity chart and mixed the two books in every account-scoped view.
+    """
+    from qt.settings_service import get_setting
+
+    if (mode or "").strip().lower() == "live":
+        return get_setting(session, "live_account_id")
+    return get_setting(session, "current_account_id")

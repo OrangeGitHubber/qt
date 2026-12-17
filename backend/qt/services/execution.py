@@ -224,9 +224,9 @@ async def open_trade(
     # `sizing_usd` lets the caller override the strategy's fixed $ per trade — the
     # engine passes the ATR-derived size when ATR sizing is on. None = the fixed
     # strategy.sizing_usd, so existing callers are unaffected.
-    from qt.settings_service import get_setting
+    from qt.broker.factory import account_tag
 
-    account_id = get_setting(session, "current_account_id")  # tag the trade's account
+    account_id = account_tag(session, mode)  # the account THIS book trades in
     effective_sizing = strategy.sizing_usd if sizing_usd is None else sizing_usd
     is_market = market_mode(json.loads(strategy.params))
     qty = _qty_for(cand.asset_class, effective_sizing, cand.price, fractional=is_market)

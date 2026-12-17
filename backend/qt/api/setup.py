@@ -79,9 +79,13 @@ async def save_alpaca_live_keys(
 
     security.set_secret(session, LIVE_SECRET_KEY_ID, keys.key_id)
     security.set_secret(session, LIVE_SECRET_KEY_SECRET, keys.key_secret)
-    # NOT written to `current_account_id`. That setting tags new trades, and the
-    # paper engine is running right now — repointing it here would stamp paper
-    # trades with the live account number.
+    # NOT written to `current_account_id`. That setting tags new PAPER trades,
+    # and the paper engine is running right now — repointing it here would stamp
+    # paper trades with the live account number. Live trades get their own tag.
+    from qt.settings_service import set_setting
+
+    if account.get("account_number"):
+        set_setting(session, "live_account_id", account.get("account_number"))
     session.add(AuditLog(
         category="setup",
         message="Alpaca LIVE keys saved and verified against the live endpoint",
@@ -98,15 +102,37 @@ async def save_alpaca_live_keys(
 
 
 @router.delete("/alpaca/live")
-def forget_alpaca_live_keys(session: Session = Depends(get_session)) -> dict:
+def forget_alpaca_live_keys(force: bool = False, session: Session = Depends(get_session)) -> dict:
     """Remove the live credentials — the fastest way to make live unreachable
     again, and it must never be harder than adding them. Strategies keep their
     `live` mode setting; with no keys `get_client` returns None and the live pass
-    simply does not trade."""
+    simply does not trade.
+
+    EXCEPT while live positions are open. The keys are the only way QT can
+    reach those positions: without them their stops are never acted on,
+    reconciliation skips them and the panic button cannot sell them. So this
+    answers 409 with the count, and the UI asks once more and resends with
+    force=true. One extra confirmation, not a lock."""
+    from qt.models import Trade
+
+    open_live = (
+        session.query(Trade.id).filter(Trade.mode == "live", Trade.status == "open").count()
+    )
+    if open_live and not force:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{open_live} LIVE position(s) are still open. Without the live keys QT "
+                "cannot watch their stops or sell them — close or liquidate them first. "
+                "Confirm to remove the keys anyway."
+            ),
+        )
     security.delete_secret(session, LIVE_SECRET_KEY_ID)
     security.delete_secret(session, LIVE_SECRET_KEY_SECRET)
     session.add(AuditLog(
-        category="setup", message="Alpaca LIVE keys removed — live trading is unreachable"
+        category="setup", message="Alpaca LIVE keys removed — live trading is unreachable",
+        detail=(f"Removed with {open_live} live position(s) still open — they are no "
+                "longer managed by QT." if open_live else ""),
     ))
     return {"ok": True, "alpaca_live_configured": False}
 

@@ -173,16 +173,22 @@ function StrategyContributionsCard() {
   const [daily, setDaily] = useState<StrategyPnlDaily | null>(null);
   const [windowDays, setWindowDays] = useState(30); // chart lookback; 0 = all time
   const [account, setAccount] = useState<string>(""); // "" = current account (default)
+  // Which book to show. "" = the server's default (the master switch's mode).
+  // Modes are per strategy, so with the master on live the paper strategies are
+  // still trading — they must stay one click away, not disappear.
+  const [book, setBook] = useState<string>("");
 
-  // Totals re-fetch when the account filter changes.
+  // Totals re-fetch when the account filter or book changes.
   useEffect(() => {
-    getStrategyPnl(account || undefined).then(setTotals).catch(() => setTotals(null));
-  }, [account]);
+    getStrategyPnl(account || undefined, book || undefined).then(setTotals).catch(() => setTotals(null));
+  }, [account, book]);
 
-  // The daily chart re-fetches whenever the window or account changes.
+  // The daily chart re-fetches whenever the window, account or book changes.
   useEffect(() => {
-    getStrategyPnlDaily(windowDays, account || undefined).then(setDaily).catch(() => setDaily(null));
-  }, [windowDays, account]);
+    getStrategyPnlDaily(windowDays, account || undefined, book || undefined)
+      .then(setDaily)
+      .catch(() => setDaily(null));
+  }, [windowDays, account, book]);
 
   if (!totals) return null;
 
@@ -205,6 +211,20 @@ function StrategyContributionsCard() {
         </h3>
         <AccountSelect value={account} onChange={setAccount} />
       </div>
+      {(totals.modes ?? []).filter((m) => m !== totals.mode).length > 0 && (
+        <div className="range-buttons">
+          {Array.from(new Set([...(totals.modes ?? []), totals.mode])).map((m) => (
+            <button
+              key={m}
+              className={`small ${totals.mode === m ? "mode-active" : ""}`}
+              onClick={() => setBook(m)}
+              title={`Show the ${m} book`}
+            >
+              {m}
+            </button>
+          ))}
+        </div>
+      )}
       <p className="hint">
         Each strategy's <strong>realized</strong> (locked-in) profit or loss — the exact split behind the single
         scoreboard line, and it sums to the account's realized total. <strong>Unrealized</strong> is what the open
@@ -551,14 +571,18 @@ function EngineCard({ heartbeat }: { heartbeat: { stale: boolean; label: string 
   async function switchMode(mode: string) {
     setNote(null);
     try {
-      if (mode === "paper") {
-        const sure = window.confirm(
-          "Paper mode places SIMULATED orders on your Alpaca paper account (no real money). Continue?",
-        );
-        if (!sure) return;
-        await setEngineMode("paper", true);
-      } else {
+      // Ask the server first and let IT decide whether this needs confirming:
+      // a 428 "Confirm to proceed" carries the right warning for that mode
+      // (simulated orders for paper, REAL MONEY for live). Hard-coding "paper"
+      // here meant the LIVE button only ever showed that text as an error and
+      // the master could never actually be switched to live.
+      try {
         await setEngineMode(mode);
+      } catch (e) {
+        const msg = (e as Error).message;
+        if (!/confirm to proceed/i.test(msg)) throw e;
+        if (!window.confirm(msg)) return;
+        await setEngineMode(mode, true);
       }
       refresh();
     } catch (e) {

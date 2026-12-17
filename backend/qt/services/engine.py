@@ -28,7 +28,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from qt.broker.alpaca import AlpacaClient, AlpacaError
-from qt.broker.factory import get_client
+from qt.broker.factory import account_tag, get_client
 from qt.db import session_scope
 from qt.models import AuditLog, Strategy, StrategyConfigVersion, Trade
 from qt.services import notify, persistence, regime, scanner, stats
@@ -97,8 +97,10 @@ def effective_mode(master: str | None, strategy_mode: str | None) -> str:
 
       * master 'off'    -> nothing runs, whatever the strategies say
       * master 'shadow' -> everything degrades to shadow: one setting stops the
-                           whole instance touching the broker without editing 18
-                           strategies one at a time
+                           whole instance OPENING anything at the broker without
+                           editing 18 strategies one at a time. Positions already
+                           open keep their exits and reconciliation (see tick) —
+                           a brake must not cut the stops on real positions
       * master 'live'   -> each strategy runs at its own mode, and a paper
                            strategy stays paper
 
@@ -1031,7 +1033,13 @@ async def tick(leverage_unlocked: bool = False) -> None:
         mode = get_mode(session)
         if mode == "off":
             return
-        client = get_client(session)
+        # The paper client is the usual source of the clock and the paper
+        # account tag. When there are NO paper keys, fall back to the live client
+        # for the clock: returning here instead (which the tick used to do) left
+        # every open live trade with its stops unwatched just because the paper
+        # keys were missing.
+        paper_client = get_client(session)
+        client = paper_client or get_client(session, "live")
         if client is None:
             return
 
@@ -1043,13 +1051,15 @@ async def tick(leverage_unlocked: bool = False) -> None:
             return
 
         equity = float(account.get("equity") or 0)
-        # Remember the PAPER account so new trades get tagged with it — even if the
-        # keys were saved before per-account tagging existed. Write only on change.
-        # Deliberately never written from a live account: this stamps new trades,
-        # and the paper book keeps trading alongside the live one.
+        # Remember each book's account number so new trades get tagged with it —
+        # even if the keys were saved before per-account tagging existed. Write
+        # only on change. The two settings stay separate: `current_account_id`
+        # is the PAPER account and `live_account_id` the live one, and a trade is
+        # stamped with the one for its own book (see factory.account_tag).
         acct_num = account.get("account_number")
-        if acct_num and get_setting(session, "current_account_id") != acct_num:
-            set_setting(session, "current_account_id", acct_num)
+        acct_setting = "current_account_id" if paper_client is not None else "live_account_id"
+        if acct_num and get_setting(session, acct_setting) != acct_num:
+            set_setting(session, acct_setting, acct_num)
         market_open = bool(clock.get("is_open"))
         closes_soon = False
         if market_open and clock.get("next_close"):
@@ -1080,13 +1090,18 @@ async def tick(leverage_unlocked: bool = False) -> None:
         # EACH MODE GETS ITS OWN CLIENT, pointed at its own host with its own
         # credentials — a live pass must not be executed through the paper
         # client, which is the single mistake that would make every "live" order
-        # a silent paper one. `client` above stays the paper client and is what
-        # the clock and the account tag come from.
+        # a silent paper one. Shadow places no orders and only needs quotes, so
+        # it borrows whichever client the clock came from.
         def client_for(run_as: str) -> AlpacaClient | None:
             if run_as not in _mode_clients:
-                _mode_clients[run_as] = (
-                    client if run_as in ("shadow", "paper") else get_client(session, run_as)
-                )
+                if run_as == "shadow":
+                    _mode_clients[run_as] = client
+                elif run_as == "paper":
+                    _mode_clients[run_as] = paper_client
+                elif run_as == "live" and paper_client is None:
+                    _mode_clients[run_as] = client
+                else:
+                    _mode_clients[run_as] = get_client(session, run_as)
             return _mode_clients[run_as]
 
         _mode_clients: dict[str, AlpacaClient | None] = {}
@@ -1097,13 +1112,24 @@ async def tick(leverage_unlocked: bool = False) -> None:
             | set(groups),
             key=lambda m: MODE_RANK.get(m, 0),
         ):
-            if effective_mode(mode, run_as) != run_as:
-                continue  # the master switch has this book cooled off
+            # NOT gated on the master switch. The master is a ceiling on what
+            # may OPEN; an open position already exists at the broker whatever
+            # the master says now. Lowering the master from live to paper or
+            # shadow as a brake used to stop the stops too, leaving a real
+            # position to fall through its stop with nothing selling it. Only
+            # `off` (handled above) stops exit management, and it says so.
             mode_client = client_for(run_as)
             if mode_client is None:
-                # Live with no credentials stored. Nothing to exit through, and
-                # nothing was ever opened through it either.
-                log.warning("tick: no broker client for %s — skipping its exits", run_as)
+                n_open = (
+                    session.query(func.count(Trade.id))
+                    .filter(Trade.mode == run_as, Trade.status == "open")
+                    .scalar()
+                )
+                if n_open:
+                    log.error(
+                        "tick: %d open %s trade(s) but no %s keys are stored — their "
+                        "stops are NOT being watched", n_open, run_as, run_as,
+                    )
                 continue
             await _manage_exits(session, mode_client, run_as, market_open, closes_soon)
 
@@ -1125,7 +1151,12 @@ async def tick(leverage_unlocked: bool = False) -> None:
                 mode_equity = equity
                 if mode_client is not client:
                     try:
-                        mode_equity = float((await mode_client.account()).get("equity") or 0)
+                        mode_account = await mode_client.account()
+                        mode_equity = float(mode_account.get("equity") or 0)
+                        if run_as == "live":
+                            live_num = mode_account.get("account_number")
+                            if live_num and get_setting(session, "live_account_id") != live_num:
+                                set_setting(session, "live_account_id", live_num)
                     except Exception as exc:  # noqa: BLE001 — AlpacaError or network
                         log.warning(
                             "tick: could not read the %s account — not trading it "
@@ -1556,7 +1587,7 @@ async def _consider_entries(
                                 strategy_id=strategy.id,
                                 config_version_id=version_id,
                                 mode=mode, symbol=cand.symbol, asset_class=cand.asset_class,
-                                account_id=get_setting(session, "current_account_id"),
+                                account_id=account_tag(session, mode),
                                 qty=0, notional=0, status="rejected",
                                 entry_reason=f"wanted to buy ({entry_reason}{rank_note}) but {rails_reason}",
                                 # Which second the engine was looking at, and at
@@ -1711,7 +1742,7 @@ async def _consider_dca_entries(
                     Trade(
                         strategy_id=strategy.id, config_version_id=version_id,
                         mode=mode, symbol=sym, asset_class=cand.asset_class,
-                        account_id=get_setting(session, "current_account_id"),
+                        account_id=account_tag(session, mode),
                         qty=0, notional=0, status="rejected",
                         entry_reason=f"wanted to buy ({reason}) but {rails_reason}",
                         entry_eval_at=cand.observed_at,

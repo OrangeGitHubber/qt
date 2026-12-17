@@ -33,6 +33,7 @@ def _reset_account_setting():
 
     with session_scope() as s:
         set_setting(s, "current_account_id", "")
+        set_setting(s, "live_account_id", "")
     yield
 
 

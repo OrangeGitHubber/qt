@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import func
+from sqlalchemy import false, func
 from sqlalchemy.orm import Session
 
 from qt.broker.factory import get_client
@@ -460,33 +460,78 @@ LIVE_MIN_CLOSED_TRADES = 20
 LIVE_MIN_DAYS_RUNNING = 7
 
 
+# Fields of a config snapshot that change no trading behaviour. A version that
+# differs from the current one ONLY in these still counts towards the paper
+# track record — renaming a strategy must not reset its 20 trades.
+_COSMETIC_FIELDS = frozenset({
+    "id", "name", "enabled", "template", "mode", "enabled_at", "notes", "version",
+    "optimized_from_id", "optimized_days",
+})
+
+
+def _behaviour(snapshot: dict) -> dict:
+    return {k: v for k, v in snapshot.items() if k not in _COSMETIC_FIELDS}
+
+
+def _same_config_version_ids(session: Session, strategy: Strategy) -> list[int]:
+    """Config versions of this strategy that trade EXACTLY like its current
+    settings (same everything except cosmetic fields)."""
+    current = _behaviour(_serialize(strategy))
+    ids: list[int] = []
+    for vid, snap in (
+        session.query(StrategyConfigVersion.id, StrategyConfigVersion.snapshot)
+        .filter(StrategyConfigVersion.strategy_id == strategy.id)
+        .all()
+    ):
+        try:
+            if _behaviour(json.loads(snap)) == current:
+                ids.append(vid)
+        except (TypeError, ValueError):
+            continue
+    return ids
+
+
 def live_promotion_blocker(session: Session, strategy: Strategy) -> str | None:
     """Why this strategy may NOT go live yet, or None if it may.
 
     Deliberately counts trades in PAPER only. Shadow fills are assumptions — the
     execution layer never ran — so shadow history proves nothing about whether
-    this strategy's orders actually fill."""
+    this strategy's orders actually fill.
+
+    And only trades made under the CURRENT config (any version that trades the
+    same way). Counting every paper trade the strategy id ever made let an edit
+    to its exits or sizing go straight to live on the strength of a record the
+    new config never earned."""
+    version_ids = _same_config_version_ids(session, strategy)
+    same_config = Trade.config_version_id.in_(version_ids) if version_ids else false()
     closed = (
         session.query(func.count(Trade.id))
         .filter(
             Trade.strategy_id == strategy.id,
             Trade.mode == "paper",
             Trade.status == "closed",
+            same_config,
         )
         .scalar()
     ) or 0
     if closed < LIVE_MIN_CLOSED_TRADES:
         return (
-            f"'{strategy.name}' has {closed} closed paper trade(s); "
-            f"{LIVE_MIN_CLOSED_TRADES} are required before it can go live. This is not "
-            "a check on whether the strategy is any good — it is a check that this "
-            "config has actually been through the order path, because bugs there only "
-            "surface once trades run."
+            f"'{strategy.name}' has {closed} closed paper trade(s) with its current "
+            f"settings; {LIVE_MIN_CLOSED_TRADES} are required before it can go live. "
+            "This is not a check on whether the strategy is any good — it is a check "
+            "that this config has actually been through the order path, because bugs "
+            "there only surface once trades run. Trades made before its last "
+            "settings change do not count."
         )
 
     first = (
         session.query(func.min(Trade.entry_at))
-        .filter(Trade.strategy_id == strategy.id, Trade.mode == "paper")
+        .filter(
+            Trade.strategy_id == strategy.id,
+            Trade.mode == "paper",
+            Trade.status != "rejected",
+            same_config,
+        )
         .scalar()
     )
     if first is not None:
@@ -494,9 +539,9 @@ def live_promotion_blocker(session: Session, strategy: Strategy) -> str | None:
         days = (datetime.now(timezone.utc) - started).days
         if days < LIVE_MIN_DAYS_RUNNING:
             return (
-                f"'{strategy.name}' has only been trading on paper for {days} day(s); "
-                f"{LIVE_MIN_DAYS_RUNNING} are required. Twenty trades in an afternoon "
-                "is one market condition, not a track record."
+                f"'{strategy.name}' has only been trading on paper with its current "
+                f"settings for {days} day(s); {LIVE_MIN_DAYS_RUNNING} are required. "
+                "Twenty trades in an afternoon is one market condition, not a track record."
             )
     return None
 
