@@ -121,6 +121,8 @@ export function entrySummary(s: EntryInputs): string {
   if (e.require_above_vwap) parts.push("above VWAP");
   if (e.require_macd_bullish) parts.push(macdLabel("MACD bullish", params.macd));
 
+  if (e.require_trend_up) parts.push("daily trend up");
+
   const rsiMin = Number(e.rsi_min) || 0;
   const rsiMax = Number(e.rsi_max) || 0;
   if (rsiMin > 0 && rsiMax > 0) parts.push(`RSI ${num(rsiMin)}–${num(rsiMax)}`);
@@ -182,6 +184,7 @@ export function exitSummary(params: StrategyParams, topN?: number): string {
 
   if (x.exit_below_vwap) parts.push("below VWAP");
   if (x.exit_on_macd_bearish) parts.push(macdLabel("MACD bearish", params.macd));
+  if (x.exit_on_trend_down) parts.push("daily trend down");
   if (x.exit_on_regime_bear) parts.push("SPY below 200-day");
   if (x.rotate_on_rank_dropout) {
     parts.push(topN && topN > 0 ? `out of top ${topN}` : "out of the top N");

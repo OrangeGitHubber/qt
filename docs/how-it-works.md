@@ -89,6 +89,10 @@ A strategy is a saved set of rules (never code):
 - **Entry rules** — e.g. up at least X% today, trading above its
   [VWAP](https://www.investopedia.com/terms/v/vwap.asp), inside an allowed
   time window.
+- **Daily trend (optional)** — buy only while the last finished day closed above at
+  least 4 of its 30, 40, 50, 60, 70 and 80-day averages, and/or sell when it is
+  above 2 or fewer. Slow on purpose, so trading costs stay small. Why it exists:
+  [crypto-signals.md](crypto-signals.md).
 - **Exit rules** — a
   [trailing stop](https://www.investopedia.com/terms/t/trailingstop.asp)
   that follows the price up and sells on a configurable pullback, a hard

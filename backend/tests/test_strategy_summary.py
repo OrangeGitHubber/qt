@@ -71,6 +71,7 @@ _ENTRY_ON = {
     "max_price": 50.0,
     "require_above_vwap": False,  # default True — turning it OFF must show
     "require_macd_bullish": True,
+    "require_trend_up": True,
     "rsi_min": 30.0,
     "rsi_max": 70.0,
     "rsi_cross_above": 40.0,
@@ -88,6 +89,7 @@ _EXIT_ON = {
     "flatten_before_close": True,
     "exit_below_vwap": True,
     "exit_on_macd_bearish": True,
+    "exit_on_trend_down": True,
     "exit_rsi_above": 70.0,
     "exit_rsi_below": 30.0,
     "exit_rsi_falling": True,

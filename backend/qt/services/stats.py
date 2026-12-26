@@ -258,6 +258,29 @@ def macd_bullish(closes: list[float], fast: int = 12, slow: int = 26, signal: in
     return m[0] > m[1]
 
 
+# TREND VOTE. Six moving averages each cast one vote: is the last completed daily
+# close above me? Buy on 4 or more, sell on 2 or fewer, and 3 changes nothing —
+# that gap is what stops a price hovering at its average from trading every day.
+#
+# FIXED ON PURPOSE, like the RSI period. Measured on BTC + ETH 2021-2026, every
+# average from 30 to 80 days worked about equally well, and which single one was
+# best changed from year to year. Voting takes the whole range instead of betting
+# on one, and a knob here would only invite re-tuning on the same history.
+TREND_LOOKBACKS = (30, 40, 50, 60, 70, 80)
+TREND_ENTER_VOTES = 4
+TREND_EXIT_VOTES = 2
+
+
+def trend_votes(closes: list[float]) -> int | None:
+    """How many of the TREND_LOOKBACKS averages the last close is above (0-6).
+    None until there is enough history for the LONGEST one: a partial count would
+    read as a weak trend when it is really a short history."""
+    if len(closes) < max(TREND_LOOKBACKS):
+        return None
+    last = closes[-1]
+    return sum(1 for n in TREND_LOOKBACKS if last > sum(closes[-n:]) / n)
+
+
 def compute(bars: list[dict], current_price: float | None = None) -> dict:
     """All watchlist stats for one symbol. Missing history yields None rather
     than a number computed over a shorter window than advertised."""

@@ -37,6 +37,9 @@ class EntryRules(BaseModel):
     # 0 = that bound is off. rsi_max caps overbought entries; rsi_min sets a floor.
     rsi_min: float = Field(default=0, ge=0, le=100)
     rsi_max: float = Field(default=0, ge=0, le=100)
+    # Trend vote: buy only when the last daily close is above at least 4 of its six
+    # 30-80 day averages. Fixed on purpose — see stats.TREND_LOOKBACKS.
+    require_trend_up: bool = False
     # RSI as a TURN rather than a level: enter only when RSI has crossed UP
     # through this value within the last few sessions (0 = off). A band admits
     # a stock sitting at 32 and rotting there for six weeks; a crossing admits
@@ -76,6 +79,7 @@ class ExitRules(BaseModel):
     flatten_before_close: bool = False
     exit_below_vwap: bool = False
     exit_on_macd_bearish: bool = False  # optional daily-MACD exit signal (off by default)
+    exit_on_trend_down: bool = False  # sell when above 2 or fewer of the six trend averages
     exit_rsi_above: float = Field(default=0, ge=0, le=100)  # 0 = off; sell when RSI >= this (overbought)
     # The two directional exits, mirroring rsi_cross_above on the way in.
     # exit_rsi_below sells when RSI drops THROUGH a floor; exit_rsi_falling

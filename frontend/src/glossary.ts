@@ -73,6 +73,12 @@ export const GLOSSARY: Record<string, GlossaryEntry> = {
     explain: "A target: once the trade is up X%, sell and bank the gain. 0 disables it.",
     url: "https://www.investopedia.com/terms/t/take-profitorder.asp",
   },
+  trend_vote: {
+    term: "Daily trend",
+    explain:
+      "Compares the last finished day's price with six averages (30, 40, 50, 60, 70 and 80 days). Buys when the price is above at least 4 of them, sells when it is above 2 or fewer, and does nothing at 3. Slow on purpose: about 13 trades a year for BTC and ETH together, so fees stay small. Expect about two losing trades for every winner — the winners are meant to be much bigger.",
+    url: "https://www.investopedia.com/terms/m/movingaverage.asp",
+  },
   macd: {
     term: "MACD",
     explain:

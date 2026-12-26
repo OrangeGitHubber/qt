@@ -1,7 +1,7 @@
-"""Four shipped strategy TEMPLATES — one per trading style, clone-only.
+"""Five shipped strategy TEMPLATES — one per trading style, clone-only.
 
-The four: a dip buyer, a trend follower, an intraday scanner rider, and a basket
-rotation sleeve. An earlier set carried a buy-and-hold DCA baseline instead of
+The five: a dip buyer, a trend follower, an intraday scanner rider, a basket
+rotation sleeve, and a slow crypto trend rule. An earlier set carried a buy-and-hold DCA baseline instead of
 the rotation one; it was retracted because a sleeve that never sells is the wrong
 shape for a tool built around turning capital over, and because the comparison it
 existed to provide is already drawn on every backtest chart as the buy-and-hold
@@ -126,6 +126,36 @@ DO NOT ADD
 EVIDENCE
 None. This is a coherent design, not a measured result. Backtest it against the
 buy-and-hold line before believing it."""
+
+
+CRYPTO_TREND_NOTES = """WHAT THIS IS
+Owns BTC and ETH while their daily trend is up and sits in cash while it is down.
+Alpaca crypto cannot be sold short, so cash is the only way to act on a fall.
+
+WHY IT IS SO SLOW
+Costs. Across 4,918 crypto paper trades (Jul-Dec 2026) the average coin moved
++0.16% while a trade was open, and the spread plus fees took 0.90%. No signal
+tested moved price by more than the cost within 4 hours. This one trades about 13
+times a year, so the cost is small next to the moves it is after.
+
+WHY ONLY BTC AND ETH
+They were the cheapest to trade: about 0.25% spread per round trip, against
+0.4-1.1% for most other coins.
+
+DO NOT ADD
+* A tight stop or a trailing stop. It would sell on ordinary daily moves and pay
+  the fee again to get back in. The 20% stop is a brake for a crash.
+* A take-profit. About two trades in three LOSE (average -5%); the winners
+  (average +22%) pay for them. Capping the winners removes the profit.
+
+EVIDENCE
+QT's own backtester, hourly prices, fees and spread included, $500 in each coin.
+Result as a share of $1000, against simply holding both:
+  Jun 2021-22   -12%  (held  -56%)      2025  +39%  (held  -9%)
+  2023-24      +115%  (held +323%)      2026  +10%  (held -46%)
+Read that with care. It lost money in 2021-22 and at one point was down about
+$660 from its best. It lags badly in a strong rise. And it was picked from about
+a dozen ideas on this same history, which flatters it. Paper-trade it."""
 
 
 SCANNER_INTRADAY_NOTES = """WHAT THIS IS
@@ -347,7 +377,35 @@ STARTER_STRATEGIES: list[dict] = [
             },
             "atr": {"period": 14, "stop_mult": 3.0},
         },
-    }
+    },
+    {
+        "name": "Template · Crypto trend (BTC + ETH)",
+        "notes": CRYPTO_TREND_NOTES,
+        "asset_class": "crypto",
+        "universe": "custom",
+        "symbols": ["BTC/USD", "ETH/USD"],   # the two cheapest to trade — see the notes
+        "rank_by": "momentum_today",
+        "rank_enabled": False,
+        "sizing_usd": 500.0,
+        # Not 1000: a fill a few cents above the quote makes the first position
+        # $500.15, and a $1000 sleeve then refuses the second coin for as long as
+        # the first is held. Measured, that halved the result of 2023-24.
+        "sleeve_usd": 1100.0,
+        "max_positions": 2,
+        "swing_mode": False,
+        "params": {
+            "entry": {
+                "min_day_gain_pct": 0,       # OFF — "up today" predicted nothing
+                "require_trend_up": True,
+            },
+            "exit": {
+                "stop_loss_pct": 20.0,       # disaster brake only
+                "trailing_stop_pct": 0,      # OFF — the trend is the exit
+                "take_profit_pct": 0,        # OFF — a few big winners pay for the rest
+                "exit_on_trend_down": True,
+            },
+        },
+    },
 ]
 
 

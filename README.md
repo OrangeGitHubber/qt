@@ -38,6 +38,7 @@ Roadmap: ~~0) skeleton~~ → ~~1) market scanner~~ → ~~2) paper-trading engine
 
 - [What we've done](docs/CHANGELOG.md) — plain-English changelog
 - [How it works](docs/how-it-works.md) — the product, the strategies, the safety rails (all market terms linked to explainers)
+- [What moves crypto](docs/crypto-signals.md) — the triggers we tested, what they were worth after costs, and what survived
 - [Decision log](docs/decisions.md) — why it's built this way
 
 ## Run on unraid (or any Docker host)

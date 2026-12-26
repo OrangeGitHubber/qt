@@ -977,6 +977,11 @@ function Editor({
               onChange={(e) => setEntry("require_macd_bullish", e.target.checked)} />
             Require bullish MACD <InfoTip k="macd" />
           </label>
+          <label className="check">
+            <input type="checkbox" checked={!!p.entry.require_trend_up}
+              onChange={(e) => setEntry("require_trend_up", e.target.checked)} />
+            Buy only while the daily trend is up <InfoTip k="trend_vote" />
+          </label>
         </div>
 
         <details className="adv">
@@ -1160,6 +1165,11 @@ function Editor({
               <input type="checkbox" checked={!!p.exit.exit_on_macd_bearish}
                 onChange={(e) => setExit("exit_on_macd_bearish", e.target.checked)} />
               Exit when MACD turns bearish <InfoTip k="macd" />
+            </label>
+            <label className="check">
+              <input type="checkbox" checked={!!p.exit.exit_on_trend_down}
+                onChange={(e) => setExit("exit_on_trend_down", e.target.checked)} />
+              Exit when the daily trend turns down <InfoTip k="trend_vote" />
             </label>
             <label className="check">
               <input type="checkbox" checked={!!p.exit.exit_rsi_falling}

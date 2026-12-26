@@ -153,6 +153,9 @@ class Candidate:
     # the direction rules need: rising = rsi > rsi_prev, crossed up through T =
     # rsi_prev <= T < rsi. Only populated when a direction rule is switched on.
     rsi_prev: float | None = None
+    # How many of the six trend averages the last COMPLETED daily close is above
+    # (see stats.trend_votes). Only set when a strategy opts into the trend rule.
+    trend_votes: int | None = None
     # Where this symbol placed in its strategy's ranking THIS cycle (1 = best),
     # and how many were ranked. None on an unranked universe (the scanner is
     # already ordered by the scan itself, and a plain watchlist has no order).
@@ -308,6 +311,15 @@ def evaluate_entry(params: dict, candidate: Candidate, now_et: datetime) -> tupl
     if entry.get("require_macd_bullish") and candidate.macd_bullish is not True:
         detail = "not enough daily history" if candidate.macd_bullish is None else "line ≤ signal (bearish)"
         return False, f"MACD not bullish — {detail}"
+    # Optional trend vote. Fail-closed on missing history, like MACD.
+    if entry.get("require_trend_up"):
+        if candidate.trend_votes is None:
+            return False, "trend unavailable — not enough daily history"
+        if candidate.trend_votes < stats.TREND_ENTER_VOTES:
+            return False, (
+                f"trend not up — above {candidate.trend_votes} of {len(stats.TREND_LOOKBACKS)} "
+                f"daily averages, needs {stats.TREND_ENTER_VOTES}"
+            )
     # Optional RSI entry band (rsi_min / rsi_max, 0 = that bound is off). Fail-
     # closed on missing RSI, like MACD — an unknown reading is not a green light.
     rsi_min = entry.get("rsi_min", 0) or 0
@@ -354,6 +366,10 @@ def evaluate_entry(params: dict, candidate: Candidate, now_et: datetime) -> tupl
         parts.append("above VWAP")
     if entry.get("require_macd_bullish"):
         parts.append("MACD bullish")
+    if entry.get("require_trend_up"):
+        parts.append(
+            f"trend up (above {candidate.trend_votes} of {len(stats.TREND_LOOKBACKS)} daily averages)"
+        )
     if (rsi_min or rsi_max) and candidate.rsi is not None:
         band = f" (band {rsi_min:g}-{rsi_max:g})" if rsi_min and rsi_max else ""
         parts.append(f"RSI {candidate.rsi:.0f}{band}")
@@ -461,6 +477,7 @@ def evaluate_exit(
     bar_high: float | None = None,
     bar_low: float | None = None,
     out: dict | None = None,
+    trend_votes: int | None = None,
 ) -> tuple[bool, str]:
     """Return (should_exit, reason). Stops and the max-hold ceiling ALWAYS apply;
     in swing mode the softer exits (take-profit, VWAP, MACD, RSI, regime) wait
@@ -620,6 +637,17 @@ def evaluate_exit(
     # None means we can't tell right now — never force an exit on that.
     if exit_rules.get("exit_on_macd_bearish") and macd_bullish is False:
         return True, "MACD turned bearish — daily line crossed below its signal"
+
+    # Optional trend exit. None (not enough history / fetch blip) never sells.
+    if (
+        exit_rules.get("exit_on_trend_down")
+        and trend_votes is not None
+        and trend_votes <= stats.TREND_EXIT_VOTES
+    ):
+        return True, (
+            f"trend turned down — above only {trend_votes} of "
+            f"{len(stats.TREND_LOOKBACKS)} daily averages"
+        )
 
     # Optional RSI overbought exit: take profit on froth. 0 = off; None RSI (not
     # enough history / fetch blip) never forces an exit.
@@ -823,6 +851,14 @@ def _exit_rsi_enabled(params: dict) -> bool:
     )
 
 
+def _entry_trend_enabled(params: dict) -> bool:
+    return bool((params.get("entry") or {}).get("require_trend_up"))
+
+
+def _exit_trend_enabled(params: dict) -> bool:
+    return bool((params.get("exit") or {}).get("exit_on_trend_down"))
+
+
 def _wants_regime_exit(strategy: Strategy | None) -> bool:
     """A stock strategy that opted into the market-regime exit (sell to cash when
     SPY is below its 200-day). Stocks only — crypto has no SPY regime."""
@@ -883,6 +919,8 @@ def _daily_lookback_days(params: dict, want_atr: bool) -> int:
     need = max(MACD_LOOKBACK_DAYS, (slow + signal) * 2 + 10)
     if want_atr:
         need = max(need, _atr_period(params) * 2 + 10)
+    if _entry_trend_enabled(params) or _exit_trend_enabled(params):
+        need = max(need, max(stats.TREND_LOOKBACKS) * 2 + 10)
     return need
 
 
@@ -924,7 +962,8 @@ async def _apply_daily_signals(
     want_macd = bool(params.get("entry", {}).get("require_macd_bullish"))
     want_atr = _atr_sizing_enabled(params)
     want_rsi = _entry_rsi_enabled(params)
-    if not candidates or not (want_macd or want_atr or want_rsi):
+    want_trend = _entry_trend_enabled(params)
+    if not candidates or not (want_macd or want_atr or want_rsi or want_trend):
         return
     fast, slow, signal = _macd_periods(params)
     period = _atr_period(params)
@@ -951,13 +990,15 @@ async def _apply_daily_signals(
         if want_rsi:
             cand.rsi = stats.rsi(daily, RSI_PERIOD)
             cand.rsi_prev = stats.rsi_back(daily, RSI_PERIOD)
+        if want_trend:
+            cand.trend_votes = stats.trend_votes([float(b["c"]) for b in daily])
 
 
 async def _daily_exit_signals(
     session: Session, client: AlpacaClient, open_trades: list[Trade]
 ) -> tuple[
     dict[int, bool | None], dict[int, float | None],
-    dict[int, float | None], dict[int, float | None],
+    dict[int, float | None], dict[int, float | None], dict[int, int | None],
 ]:
     """For every open trade whose strategy opted into exit_on_macd_bearish and/or
     the ATR stop, return ({trade_id: macd_bullish}, {trade_id: atr_pct}). Computed
@@ -984,7 +1025,7 @@ async def _daily_exit_signals(
         want_macd = bool(params.get("exit", {}).get("exit_on_macd_bearish"))
         want_atr = _atr_value_needed(params)
         want_rsi = _exit_rsi_enabled(params)
-        if not (want_macd or want_atr or want_rsi):
+        if not (want_macd or want_atr or want_rsi or _exit_trend_enabled(params)):
             continue
         grouped[t.strategy_id] = (s, params, {t.symbol})
 
@@ -994,6 +1035,7 @@ async def _daily_exit_signals(
     # The reading RSI_SLOPE_SPAN bars back, for exit_rsi_falling. Computed in
     # the same pass off the same bars — no extra fetch.
     rsi_prevs: dict[int, float | None] = {}
+    trend_flags: dict[int, int | None] = {}
     for sid, (s, params, symbols) in grouped.items():
         fast, slow, signal = _macd_periods(params)
         period = _atr_period(params)
@@ -1024,7 +1066,9 @@ async def _daily_exit_signals(
             if want_rsi:
                 rsi_flags[t.id] = stats.rsi(daily, RSI_PERIOD)
                 rsi_prevs[t.id] = stats.rsi_back(daily, RSI_PERIOD)
-    return macd_flags, atr_pcts, rsi_flags, rsi_prevs
+            if _exit_trend_enabled(params):
+                trend_flags[t.id] = stats.trend_votes([float(b["c"]) for b in daily])
+    return macd_flags, atr_pcts, rsi_flags, rsi_prevs, trend_flags
 
 
 async def tick(leverage_unlocked: bool = False) -> None:
@@ -1237,9 +1281,9 @@ async def _manage_exits(
     # Daily-MACD exit signal AND the ATR stop's current ATR%, both computed once up
     # front for the strategies that opted in (one shared batched daily-bars call
     # each). Empty dicts when nobody opted in.
-    macd_exit_flags, atr_exit_pcts, rsi_exit_flags, rsi_exit_prevs = await _daily_exit_signals(
-        session, client, open_trades
-    )
+    (
+        macd_exit_flags, atr_exit_pcts, rsi_exit_flags, rsi_exit_prevs, trend_exit_votes,
+    ) = await _daily_exit_signals(session, client, open_trades)
 
     # Market-regime exit (opt-in, stocks): compute the regime ONCE, and only if
     # some open stock position's strategy wants it (otherwise zero extra work — and
@@ -1289,6 +1333,7 @@ async def _manage_exits(
                 atr_pct=atr_exit_pcts.get(trade.id),
                 rsi=rsi_exit_flags.get(trade.id),
                 rsi_prev=rsi_exit_prevs.get(trade.id),
+                trend_votes=trend_exit_votes.get(trade.id),
                 regime_bearish=regime_bearish and trade.asset_class == "stock",
                 # No swing deferral for a 24/7 asset — see evaluate_exit.
                 is_crypto=trade.asset_class == "crypto",

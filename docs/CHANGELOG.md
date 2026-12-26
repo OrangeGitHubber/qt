@@ -3,6 +3,38 @@
 Newest first. Each phase links to the technical details in
 [how-it-works.md](how-it-works.md) and the reasoning in [decisions.md](decisions.md).
 
+## Crypto was losing to its own costs. A slow trend rule, and the evidence for it (2026-12-26)
+
+Crypto paper trading has lost money for months. Measured over 4,918 of its closed
+trades, against an independent price feed:
+
+| per average trade | |
+|---|---|
+| what the coin did while we held it | **+0.16%** |
+| buying at the ask and selling at the bid | -0.45% |
+| fees | -0.45% |
+| **what was left** | **-0.75%** |
+
+The picks were not the problem; they were worth about a sixth of what they cost.
+The journal could not show it, because fees are recorded per day and never
+reach a trade's P&L.
+
+26 possible triggers were then tested on 31 coins since 2020. **None moved price
+by more than the cost within 4 hours**, including "up today", which most crypto
+strategies here buy on. The full table is in [crypto-signals.md](crypto-signals.md).
+
+What held up is slow, and it is now two switches on the strategy form (crypto and
+stocks, both off by default):
+
+- **Buy only while the daily trend is up**: the last finished day closed above at
+  least 4 of its six averages (30, 40, 50, 60, 70 and 80 days).
+- **Exit when the daily trend turns down**: above 2 or fewer. At 3 nothing
+  happens, so a price sitting on its average does not trade every day.
+
+The averages are fixed on purpose. No single one was clearly best, and a setting
+would only invite tuning it to the past. A new template, **Crypto trend
+(BTC + ETH)**, uses both. Its notes carry the results, including the bad years.
+
 ## Nine ways the live book could be left unwatched, mislabelled or unreachable (2026-12-17)
 
 A review of the live-mode series found places where live positions could end up

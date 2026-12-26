@@ -346,12 +346,13 @@ def _daily_signal_report(
     caveat, and a caveat on every result is a caveat nobody reads."""
     names = [n for n, on in (
         ("MACD", _macd_on(params)), ("RSI", _rsi_on(params)), ("ATR", _atr_on(params)),
+        ("trend", _trend_on(params)),
     ) if on]
     if not names:
         return None
     from_daily = bool(daily_bars_by_symbol)
     intraday = bar_seconds is not None and bar_seconds < 86_400
-    listed = " and ".join(names) if len(names) < 3 else "MACD, RSI and ATR"
+    listed = " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
     report = {
         "indicators": names,
         "computed_from": "daily bars" if from_daily else "the replay's own bars",
@@ -751,6 +752,38 @@ def _rsi_on(params: dict) -> bool:
         or float(x.get("exit_rsi_below", 0) or 0) > 0
         or bool(x.get("exit_rsi_falling"))
     )
+
+
+def _trend_on(params: dict) -> bool:
+    return bool(
+        (params.get("entry") or {}).get("require_trend_up")
+        or (params.get("exit") or {}).get("exit_on_trend_down")
+    )
+
+
+def _annotate_trend(
+    prepared: dict[str, list[dict]],
+    params: dict,
+    daily_bars_by_symbol: dict[str, list[dict]] | None = None,
+    day_of=_et_day,
+) -> None:
+    """Attach `trend_votes` to each prepared bar, in place. Prior completed bars
+    only (closes[:i], or the daily frontier), mirroring _annotate_macd — no
+    look-ahead. No-op when the trend rule is off."""
+    if not _trend_on(params):
+        return
+    if daily_bars_by_symbol is not None:
+        for symbol, series in prepared.items():
+            ordered, cutoff = _daily_frontier(series, daily_bars_by_symbol.get(symbol) or [], day_of)
+            closes = [float(b["c"]) for b in ordered]
+            by_day = {d: stats.trend_votes(closes[:k]) for d, k in cutoff.items()}
+            for bar in series:
+                bar["trend_votes"] = by_day[bar["day"]]
+        return
+    for series in prepared.values():
+        closes = [b["close"] for b in series]
+        for i, bar in enumerate(series):
+            bar["trend_votes"] = stats.trend_votes(closes[:i])
 
 
 def _annotate_rsi(
@@ -1834,6 +1867,7 @@ def run_backtest(
     _annotate_macd(prepared, params, daily_bars_by_symbol, day_of)
     _annotate_atr(prepared, bars_by_symbol, params, daily_bars_by_symbol, day_of)
     _annotate_rsi(prepared, params, daily_bars_by_symbol, day_of)
+    _annotate_trend(prepared, params, daily_bars_by_symbol, day_of)
     # At or below the live engine's 60-second poll cadence, a bar's high/low carry
     # information the live engine could not have had — see _apply_poller_view.
     # Coarser bars are untouched, so every 15-minute/hourly/daily backtest keeps
@@ -2043,6 +2077,7 @@ def run_backtest(
                     atr_pct=bar.get("atr_pct"),
                     rsi=bar.get("rsi"),
                     rsi_prev=bar.get("rsi_prev"),
+                    trend_votes=bar.get("trend_votes"),
                     is_crypto=strategy["asset_class"] == "crypto",
                     bar_high=bar["high"], bar_low=bar["low"], out=trigger,
                 )
@@ -2120,6 +2155,7 @@ def run_backtest(
                 macd_bullish=bar.get("macd_bullish"),
                 rsi=bar.get("rsi"),
                 rsi_prev=bar.get("rsi_prev"),
+                trend_votes=bar.get("trend_votes"),
                 rank=rank_pos, rank_of=rank_of,
             )
             # THE MARKET'S OWN HOURS, checked before the strategy's rules. Not an
@@ -2643,6 +2679,7 @@ def run_portfolio_backtest(
             daily, day_of,
         )
         _annotate_rsi(prepared, strat_by_id[sid]["params"], daily, day_of)
+        _annotate_trend(prepared, strat_by_id[sid]["params"], daily, day_of)
     # The poller view is a property of the SHARED timeline, not of one strategy:
     # every strategy in a portfolio run replays the same stream, so the bar size is
     # measured once across all of them and applied to all of them. See
@@ -2779,6 +2816,7 @@ def run_portfolio_backtest(
                     atr_pct=bar.get("atr_pct"),
                     rsi=bar.get("rsi"),
                     rsi_prev=bar.get("rsi_prev"),
+                    trend_votes=bar.get("trend_votes"),
                     is_crypto=strat["asset_class"] == "crypto",
                     bar_high=bar["high"], bar_low=bar["low"], out=trigger,
                 )
@@ -2846,6 +2884,7 @@ def run_portfolio_backtest(
                 macd_bullish=bar.get("macd_bullish"),
                 rsi=bar.get("rsi"),
                 rsi_prev=bar.get("rsi_prev"),
+                trend_votes=bar.get("trend_votes"),
                 rank=rank_pos, rank_of=rank_of,
             )
             # The same gate as run_backtest's, and it has to be restated here

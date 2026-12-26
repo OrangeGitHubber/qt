@@ -40,6 +40,7 @@ export interface StrategyParams {
     max_price: number;
     require_above_vwap: boolean;
     require_macd_bullish?: boolean; // optional daily-MACD entry filter (off by default)
+    require_trend_up?: boolean; // buy only above most of the 30-80 day averages
     rsi_min?: number; // RSI entry band floor (0 = off)
     rsi_max?: number; // RSI entry band cap — avoid overbought entries (0 = off)
     rsi_cross_above?: number; // enter only as RSI crosses UP through this (0 = off)
@@ -55,6 +56,7 @@ export interface StrategyParams {
     flatten_before_close: boolean;
     exit_below_vwap: boolean;
     exit_on_macd_bearish?: boolean; // optional daily-MACD exit signal (off by default)
+    exit_on_trend_down?: boolean; // sell when below most of the 30-80 day averages
     exit_rsi_above?: number; // sell when RSI >= this (overbought take-profit); 0 = off
     exit_rsi_below?: number; // sell when RSI drops through this floor; 0 = off
     /** Sell after handing back this share of the peak GAIN. 0 = off. Unlike a

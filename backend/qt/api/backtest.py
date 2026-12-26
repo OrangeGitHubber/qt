@@ -1202,7 +1202,7 @@ def _uses_daily_only_signals(params: dict) -> bool:
         or float(atr.get("trail_mult", 0) or 0) > 0
         or float(atr.get("risk_usd", 0) or 0) > 0
     )
-    return macd or rsi or atr_on
+    return macd or rsi or atr_on or backtest._trend_on(params)
 
 
 def _has_price_triggered_exit(params: dict) -> bool:
@@ -1241,6 +1241,8 @@ def daily_signal_names(params: dict) -> str:
         names.append("MACD")
     if _uses_rsi(params):
         names.append("RSI")
+    if backtest._trend_on(params):
+        names.append("the trend rule")
     if float(atr.get("stop_mult", 0) or 0) > 0:
         names.append("the ATR stop")
     if float(atr.get("trail_mult", 0) or 0) > 0:
@@ -1366,6 +1368,7 @@ def _needs_warmup(params: dict) -> bool:
         entry.get("require_macd_bullish")
         or exit_rules.get("exit_on_macd_bearish")
         or _uses_rsi(params)
+        or backtest._trend_on(params)
         or float(atr.get("stop_mult", 0) or 0) > 0
         or float(atr.get("trail_mult", 0) or 0) > 0
         or float(atr.get("risk_usd", 0) or 0) > 0

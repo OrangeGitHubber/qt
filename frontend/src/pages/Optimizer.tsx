@@ -96,6 +96,8 @@ function wantsDailySignals(s: StrategyRow | undefined): boolean {
   return !!(
     e?.require_macd_bullish ||
     x?.exit_on_macd_bearish ||
+    e?.require_trend_up ||
+    x?.exit_on_trend_down ||
     (e?.rsi_min ?? 0) > 0 ||
     (e?.rsi_max ?? 0) > 0 ||
     (x?.exit_rsi_above ?? 0) > 0 ||

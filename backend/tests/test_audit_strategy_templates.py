@@ -51,9 +51,9 @@ def _by(name_fragment: str) -> dict:
 
 # ── they exist, and they are marked ────────────────────────────────────────
 
-def test_all_four_are_seeded(client):
+def test_all_five_are_seeded(client):
     got = _templates(client)
-    assert len(got) == 4, sorted(got)
+    assert len(got) == 5, sorted(got)
     for spec in STARTER_STRATEGIES:
         assert spec["name"] in got
 
