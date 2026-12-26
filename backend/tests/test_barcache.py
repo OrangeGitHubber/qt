@@ -311,3 +311,17 @@ def test_a_typo_in_the_retention_env_var_does_not_disable_pruning(monkeypatch):
     assert barcache.intraday_keep_days() == barcache.INTRADAY_KEEP_DAYS
     monkeypatch.setenv("QT_BAR_CACHE_KEEP_DAYS", "500")
     assert barcache.intraday_keep_days() == 500
+
+
+def test_a_postgres_cache_url_uses_the_driver_we_ship():
+    """No connection is made here: building the engine is what failed. The default
+    driver belongs to SQLAlchemy and changed under us in 2.1; the one in
+    pyproject.toml is psycopg2."""
+    eng = barcache.make_engine("postgresql://user:pw@example.invalid:5432/bars")
+    assert eng.dialect.driver == "psycopg2"
+    assert eng.url.host == "example.invalid" and eng.url.database == "bars"
+
+
+def test_a_cache_url_that_names_its_own_driver_is_left_alone():
+    eng = barcache.make_engine("postgresql+psycopg2://user:pw@example.invalid/bars")
+    assert eng.url.drivername == "postgresql+psycopg2"

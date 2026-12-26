@@ -214,6 +214,11 @@ class CryptoMinuteBar(CacheBase):
 
 def make_engine(url: str | None = None) -> Engine:
     url = url or bar_cache_url()
+    # Name the driver we ship. Bare "postgresql://" means "SQLAlchemy's default",
+    # and 2.1 changed that default to psycopg 3, which is not installed: an image
+    # rebuild alone was enough to stop the cache from opening.
+    if url.startswith("postgresql://"):
+        url = "postgresql+psycopg2://" + url[len("postgresql://"):]
     kwargs: dict = {}
     if url.startswith("sqlite"):
         kwargs["connect_args"] = {"check_same_thread": False}

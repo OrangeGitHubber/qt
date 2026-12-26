@@ -40,6 +40,11 @@ copying a template fills in anything missing with the form's default, which is o
 The first copy therefore had a rule that was never in the backtests. The template
 now says off, and a test checks that a copy of any template keeps its rules.
 
+Also fixed: **a Postgres price-history cache had stopped opening.** A rebuild
+picked up SQLAlchemy 2.1, which expects a different Postgres driver than the one
+we ship. QT now names its driver. Trading was not affected; scanner replays and
+backtests that need the cache were. The built-in SQLite cache never had this.
+
 ## Nine ways the live book could be left unwatched, mislabelled or unreachable (2026-12-17)
 
 A review of the live-mode series found places where live positions could end up
