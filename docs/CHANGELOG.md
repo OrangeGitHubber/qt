@@ -35,6 +35,11 @@ The averages are fixed on purpose. No single one was clearly best, and a setting
 would only invite tuning it to the past. A new template, **Crypto trend
 (BTC + ETH)**, uses both. Its notes carry the results, including the bad years.
 
+Corrected the same day: the template did not mention the VWAP entry rule, and
+copying a template fills in anything missing with the form's default, which is on.
+The first copy therefore had a rule that was never in the backtests. The template
+now says off, and a test checks that a copy of any template keeps its rules.
+
 ## Nine ways the live book could be left unwatched, mislabelled or unreachable (2026-12-17)
 
 A review of the live-mode series found places where live positions could end up

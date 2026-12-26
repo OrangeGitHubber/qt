@@ -299,3 +299,29 @@ def test_every_template_explains_itself(spec):
     assert len(notes) > 400, spec["name"]
     assert "WHAT THIS IS" in notes
     assert "EVIDENCE" in notes or "WHAT TO CHANGE" in notes
+
+
+@pytest.mark.parametrize("spec", STARTER_STRATEGIES, ids=lambda s: s["name"])
+def test_a_clone_trades_by_the_same_rules_as_its_template(spec):
+    """A template is stored raw, a clone goes through the API, and the API fills
+    in what is missing. A default that is ON therefore appears only in the clone:
+    the crypto template shipped without `require_above_vwap` and its first clone
+    had the rule switched on, unlike anything that had been backtested."""
+    from qt.api.strategies import StrategyParams
+    from qt.services.execution import ENTRY_SLIP_PCT, EXIT_SLIP_PCT
+
+    # Filled in, but identical to what the engine uses when they are absent.
+    same_anyway = {
+        "entry_slippage_pct": ENTRY_SLIP_PCT,
+        "exit_slippage_pct": EXIT_SLIP_PCT,
+        "exit_slippage_max_pct": EXIT_SLIP_PCT,
+    }
+    cloned = StrategyParams(**spec["params"]).model_dump()
+    added = {
+        f"{section}.{key}": value
+        for section, rules in cloned.items() if isinstance(rules, dict)
+        for key, value in rules.items()
+        if key not in (spec["params"].get(section) or {})
+        and value and same_anyway.get(key) != value
+    }
+    assert added == {}, f"cloning {spec['name']} switches on {added}"

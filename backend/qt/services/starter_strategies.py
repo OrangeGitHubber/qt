@@ -397,6 +397,9 @@ STARTER_STRATEGIES: list[dict] = [
             "entry": {
                 "min_day_gain_pct": 0,       # OFF — "up today" predicted nothing
                 "require_trend_up": True,
+                # Said out loud because the API's default is True: left out, every
+                # clone switched on a rule the backtests above never had.
+                "require_above_vwap": False,
             },
             "exit": {
                 "stop_loss_pct": 20.0,       # disaster brake only
