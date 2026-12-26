@@ -6,6 +6,7 @@ import json
 import logging
 import uuid
 from datetime import datetime, timezone
+from decimal import ROUND_DOWN, Decimal
 
 from sqlalchemy.orm import Session
 
@@ -117,6 +118,23 @@ async def _await_fill(client: AlpacaClient, order_id: str) -> tuple[dict | None,
         if order.get("status") in DEAD_STATUSES:
             return None, order
     return None, order
+
+
+def sellable_crypto_qty(qty: float) -> float:
+    """`qty` rounded DOWN to digits that survive the trip to the broker and back.
+
+    Alpaca reports coins to 9 decimals. A float carries only 15 digits for certain,
+    so a large balance does not come back as it went in: 8490806.945863125 PEPE is
+    printed by Python as 8490806.945863126. QT asked to sell that, one billionth of
+    a coin more than it held, and was refused every minute from 2026-08-11 to
+    2026-12-26, about 191,000 times, with the stop long since hit.
+
+    What is left behind is worth far less than a cent and reconcile already treats
+    it as nothing."""
+    exact = Decimal(repr(float(qty)))
+    whole_digits = max(exact.adjusted() + 1, 0)
+    places = max(min(9, 15 - whole_digits), 0)
+    return float(exact.quantize(Decimal(1).scaleb(-places), rounding=ROUND_DOWN))
 
 
 def attributable_qty(mine: float, siblings: float, held: float) -> float:
@@ -428,7 +446,7 @@ async def close_trade(
                 # `held` is the whole symbol's position — every strategy's coins
                 # in one number. Take only this trade's share of it.
                 mine = attributable_qty(trade.qty, _sibling_open_qty(session, trade), held)
-                sell_qty = min(sell_qty, mine)
+                sell_qty = sellable_crypto_qty(min(sell_qty, mine))
                 shortfall_pct = (trade.qty - sell_qty) / trade.qty * 100 if trade.qty else 0.0
                 if 0 < shortfall_pct <= CRYPTO_FEE_IN_KIND_MAX_PCT:
                     # Inside the fee band this IS the fee, and reconcile would

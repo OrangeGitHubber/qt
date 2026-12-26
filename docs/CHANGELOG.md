@@ -45,6 +45,12 @@ picked up SQLAlchemy 2.1, which expects a different Postgres driver than the one
 we ship. QT now names its driver. Trading was not affected; scanner replays and
 backtests that need the cache were. The built-in SQLite cache never had this.
 
+And: **very large coin balances could not be sold.** A balance such as
+8490806.945863125 PEPE has more digits than the computer's number format holds, so
+QT asked to sell a billionth of a coin more than it had. Alpaca refused that every
+minute for four months, with the stop long since hit. Crypto sales, including the
+panic button, are now rounded down to digits that always survive.
+
 ## Nine ways the live book could be left unwatched, mislabelled or unreachable (2026-12-17)
 
 A review of the live-mode series found places where live positions could end up

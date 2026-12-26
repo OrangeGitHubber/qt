@@ -94,3 +94,28 @@ def test_liquidate_include_orphans_flattens_everything(client, configured):
 def test_liquidate_needs_alpaca_configured(client):
     # No keys saved -> the endpoint's require_client dependency should reject it.
     assert client.post("/api/broker/liquidate", json={}).status_code in (400, 401, 409, 422, 503)
+
+
+def test_liquidate_never_asks_for_more_crypto_than_is_held(client, configured):
+    """The panic button had the exit path's rounding fault: this balance prints
+    back one unit higher than the broker reported it, and the sale is refused."""
+    from decimal import Decimal
+
+    held = "8490806.945863125"
+    with session_scope() as s:
+        s.query(Trade).delete()
+        s.query(Strategy).delete()
+        strat = Strategy(name="Liq", asset_class="crypto", universe="scanner", params='{"entry": {}, "exit": {}}')
+        s.add(strat)
+        s.flush()
+        s.add(Trade(strategy_id=strat.id, mode="paper", symbol="PEPE/USD", asset_class="crypto",
+                    status="open", qty=float(held), notional=24, entry_price=0.00000288))
+        s.commit()
+    close_pos = AsyncMock(return_value={})
+    positions = [{"symbol": "PEPEUSD", "qty": held, "current_price": "0.000004"}]
+    with patch.object(AlpacaClient, "list_positions", new=AsyncMock(return_value=positions)), \
+         patch.object(AlpacaClient, "close_position", new=close_pos):
+        client.post("/api/broker/liquidate", json={"include_orphans": False})
+    asked = Decimal(str(close_pos.call_args.kwargs["qty"]))
+    assert Decimal("8490806.9") < asked <= Decimal(held)
+    _cleanup()

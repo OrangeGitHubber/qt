@@ -312,3 +312,66 @@ async def test_an_exit_that_filled_during_the_cancel_race_is_adopted(strategy_ro
             assert trade.status == "closed"
             # The real average, not the tick price we asked against.
             assert trade.exit_price == pytest.approx(112.5)
+
+
+# --------------------------------------------------------------------------
+# 5. A balance with more digits than a float can carry.
+# --------------------------------------------------------------------------
+
+# The real PEPE position. float() keeps it, but prints it back one unit higher.
+PEPE_HELD = "8490806.945863125"
+
+
+async def test_a_balance_too_long_for_a_float_can_still_be_sold(strategy_row):
+    """Refused every minute from 2026-08-11 to 2026-12-26: requested
+    8490806.945863126, available 8490806.945863125. The fake broker here applies
+    the same rule to the same text the real one receives."""
+    from decimal import Decimal
+
+    from qt.broker.alpaca import AlpacaError
+
+    sent = []
+
+    async def strict_broker(self, symbol, qty, side, limit_price, client_order_id, time_in_force="day"):
+        sent.append(str(qty))
+        if Decimal(str(qty)) > Decimal(PEPE_HELD):
+            raise AlpacaError(403, "insufficient balance")
+        return {"id": "s-1"}
+
+    filled = {"id": "s-1", "status": "filled", "filled_qty": "8490806.94586312", "filled_avg_price": "100"}
+    with (
+        patch.object(AlpacaClient, "submit_order", strict_broker),
+        patch.object(AlpacaClient, "get_order", new=AsyncMock(return_value=filled)),
+        patch.object(AlpacaClient, "list_positions",
+                     new=AsyncMock(return_value=[{"symbol": "AAVEUSD", "qty": PEPE_HELD}])),
+        patch("qt.services.execution.FILL_POLL_SECONDS", (0,)),
+    ):
+        with session_scope() as s:
+            trade = _open_crypto(s, strategy_row, float(PEPE_HELD))
+            assert await execution.close_trade(s, _client(), trade, 100.0, "stop-loss") is True, sent
+            assert trade.status == "closed"
+
+
+@pytest.mark.parametrize("held", [
+    "0.581728885", "0.004010281", "21307.537754305", "999999.999999999", "10", "0",
+])
+def test_an_ordinary_balance_is_sold_in_full(held):
+    """Up to 999,999 coins every one of the 9 decimals survives, so nothing may be
+    shaved off: rounding down for its own sake would leave crumbs on each sale."""
+    assert execution.sellable_crypto_qty(float(held)) == float(held)
+
+
+@pytest.mark.parametrize("held", [
+    PEPE_HELD, "12345678.123456789", "98765432109.123456789", "0.002072606",
+])
+def test_the_amount_sent_is_never_above_the_balance(held):
+    from decimal import Decimal
+
+    sent = Decimal(str(execution.sellable_crypto_qty(float(held))))
+    assert sent <= Decimal(held)
+    assert sent >= Decimal(held) * Decimal("0.999999999")
+
+
+def test_a_share_of_a_shared_position_is_cut_to_nine_decimals():
+    """Splitting a position pro rata gives a tail the broker cannot represent."""
+    assert execution.sellable_crypto_qty(0.0020726063938806866) == 0.002072606
