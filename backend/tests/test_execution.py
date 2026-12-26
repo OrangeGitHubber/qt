@@ -63,6 +63,7 @@ async def test_paper_unfilled_buy_is_cancelled_and_journaled(strategy_row):
 
     async def fake_cancel(self, order_id):
         cancels.append(order_id)
+        pending["status"] = "canceled"  # the broker confirms it; "new" would still be undecided
 
     with (
         patch.object(AlpacaClient, "submit_order", new=AsyncMock(return_value={"id": "order-2"})),

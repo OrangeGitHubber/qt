@@ -282,6 +282,16 @@ def reconcile(
                     )
                 )
                 continue
+            # Before looking at the position: a working order may have filled only in
+            # part so far, and adopting that part would lose the rest.
+            if entry_order is not None and entry_order.status in WORKING_ORDER_STATES:
+                actions.append(
+                    Action(
+                        "await_entry", t.id, t.symbol,
+                        reason="entry order still working at broker — leaving trade open",
+                    )
+                )
+                continue
             if pos is not None:
                 # No confirmed fill recorded, but the broker holds the position:
                 # it did fill. Adopt the broker's quantity ONLY when this trade is
@@ -299,14 +309,6 @@ def reconcile(
                             else "reconciled: position present though entry was unconfirmed "
                                  "(kept this trade's own quantity — the symbol is shared)"
                         ),
-                    )
-                )
-                continue
-            if entry_order is not None and entry_order.status in WORKING_ORDER_STATES:
-                actions.append(
-                    Action(
-                        "await_entry", t.id, t.symbol,
-                        reason="entry order still working at broker — leaving trade open",
                     )
                 )
                 continue
@@ -425,6 +427,13 @@ async def apply_reconciliation(session, client, mode: str) -> list[Action]:
         log.warning("reconciliation skipped: broker unreachable: %s", exc)
         return []
 
+    # Undecided orders are settled from the ORDER, which knows the real price and
+    # quantity, before anything is inferred from positions.
+    from qt.services.execution import settle_pending_orders
+
+    await settle_pending_orders(session, client, open_trades)
+    open_trades = [t for t in open_trades if t.status == "open"]
+
     trades_by_id = {t.id: t for t in open_trades}
     views = [
         OpenTradeView(
@@ -455,6 +464,15 @@ async def apply_reconciliation(session, client, mode: str) -> list[Action]:
             filled_avg_price=_to_float(o.get("filled_avg_price")),
         )
         for o in raw_orders
+    ]
+
+    # Still undecided after asking directly, whatever the list calls it: one can hang
+    # as "pending_cancel" for weeks, or drop off the list this very second. Neither
+    # may read as "never filled". Added last, because the last entry per id wins.
+    orders += [
+        OrderView(id=t.entry_order_id, symbol=t.symbol, status="accepted")
+        for t in open_trades
+        if t.entry_price is None and t.entry_order_id
     ]
 
     actions = reconcile(views, positions, orders)

@@ -3,6 +3,30 @@
 Newest first. Each phase links to the technical details in
 [how-it-works.md](how-it-works.md) and the reasoning in [decisions.md](decisions.md).
 
+## An order QT stopped watching was treated as an order that never filled (2026-12-26)
+
+QT waits about 6 seconds for an order, then cancels it. It used to look once, right
+after the cancel, and believe what it saw. At the market open Alpaca was often
+still busy: orders filled 10 to 20 seconds in, and once after 111 seconds.
+
+| what happened | what QT wrote down | the result |
+|---|---|---|
+| part of a sell filled late | "did not fill" | the journal claimed shares that were gone, and every later sell was refused. Eight stocks were stuck, the oldest since August |
+| a whole sell filled late | "did not fill", then sold **again** | another strategy's shares were sold, or the account went **short** (BAC, SCHW, TRV) |
+| a buy filled late | "did not fill" | a position no strategy knew about or would ever sell |
+
+All of it was on paper. With live money the second row is the dangerous one.
+
+Now:
+
+- After a cancel QT waits for the broker's **final** answer.
+- If there is none yet, the order is remembered on its trade and checked every
+  minute. **No second order goes out until the first is settled**, also after a
+  restart. A buy still waiting shows as an open position without a price.
+- A sell never asks for more than the account holds, for stocks as well as crypto.
+  A short position counts as holding nothing.
+- If an order stays undecided for 10 checks, Slack says so once.
+
 ## Crypto was losing to its own costs. A slow trend rule, and the evidence for it (2026-12-26)
 
 Crypto paper trading has lost money for months. Measured over 4,918 of its closed

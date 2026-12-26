@@ -1265,6 +1265,13 @@ async def _manage_exits(
     )
     if not open_trades:
         return
+    from qt.services import execution
+
+    # Orders an earlier tick could not get an answer about come first. What is left
+    # is what we really hold, with nothing outstanding against it.
+    open_trades = await execution.settle_pending_orders(session, client, open_trades)
+    if not open_trades:
+        return
     try:
         quotes, observed_at = await _quotes_for(client, open_trades)
     except AlpacaError as exc:

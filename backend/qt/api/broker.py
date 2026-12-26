@@ -18,7 +18,7 @@ from qt.broker.factory import get_client
 from qt.broker.alpaca import AlpacaClient
 from qt.db import get_session
 from qt.models import AuditLog, Trade
-from qt.services.execution import sellable_crypto_qty
+from qt.services.execution import sellable_qty
 
 log = logging.getLogger("qt.api.broker")
 
@@ -117,8 +117,7 @@ async def _liquidate_one_book(
             if pos is None:
                 continue  # broker isn't holding it — nothing to sell, just reconcile below
             qty_to_close = min(t.qty, pos["qty"]) if pos["qty"] else t.qty
-            if t.asset_class == "crypto":
-                qty_to_close = sellable_crypto_qty(qty_to_close)
+            qty_to_close = sellable_qty(qty_to_close)
             try:
                 await client.close_position(pos["symbol"], qty=qty_to_close)
                 positions_closed += 1

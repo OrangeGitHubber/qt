@@ -358,7 +358,7 @@ async def test_a_balance_too_long_for_a_float_can_still_be_sold(strategy_row):
 def test_an_ordinary_balance_is_sold_in_full(held):
     """Up to 999,999 coins every one of the 9 decimals survives, so nothing may be
     shaved off: rounding down for its own sake would leave crumbs on each sale."""
-    assert execution.sellable_crypto_qty(float(held)) == float(held)
+    assert execution.sellable_qty(float(held)) == float(held)
 
 
 @pytest.mark.parametrize("held", [
@@ -367,11 +367,11 @@ def test_an_ordinary_balance_is_sold_in_full(held):
 def test_the_amount_sent_is_never_above_the_balance(held):
     from decimal import Decimal
 
-    sent = Decimal(str(execution.sellable_crypto_qty(float(held))))
+    sent = Decimal(str(execution.sellable_qty(float(held))))
     assert sent <= Decimal(held)
     assert sent >= Decimal(held) * Decimal("0.999999999")
 
 
 def test_a_share_of_a_shared_position_is_cut_to_nine_decimals():
     """Splitting a position pro rata gives a tail the broker cannot represent."""
-    assert execution.sellable_crypto_qty(0.0020726063938806866) == 0.002072606
+    assert execution.sellable_qty(0.0020726063938806866) == 0.002072606

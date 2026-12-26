@@ -26,6 +26,16 @@ FILL_POLL_SECONDS = (1, 2, 3)  # ~6s total
 # it can no longer be cancelled. Whatever filled_qty it carries is final.
 DEAD_STATUSES = ("canceled", "expired", "rejected")
 
+# How long to keep asking what became of an order after cancelling it. A cancel is
+# a request: at the open Alpaca has gone on filling an order for 20 seconds after
+# QT gave up on it, and once for 111. An order still undecided after this is
+# remembered on its trade and settled by a later tick (settle_pending_orders).
+SETTLE_POLL_SECONDS = (0, 1, 2, 3)
+
+# Ticks an order may stay undecided before someone is told.
+UNDECIDED_ALERT_AFTER = 10
+_undecided_checks: dict[int, int] = {}
+
 # Alpaca will not accept an order worth less than about a dollar. An exit below
 # that can NEVER be accepted, so submitting it is not a retry, it is a loop:
 # close_trade is called from every 60-second tick for as long as the trade is
@@ -120,7 +130,34 @@ async def _await_fill(client: AlpacaClient, order_id: str) -> tuple[dict | None,
     return None, order
 
 
-def sellable_crypto_qty(qty: float) -> float:
+def _is_settled(order: dict | None) -> bool:
+    """Whether the broker is finished with this order, so `filled_qty` is final."""
+    status = (order or {}).get("status")
+    return status == "filled" or status in DEAD_STATUSES
+
+
+async def _cancel_and_settle(client: AlpacaClient, order_id: str) -> dict | None:
+    """Cancel an order and return its FINAL state, or None while it has none.
+
+    Reading once, straight after the cancel, is what lost real fills: the order
+    still said "pending_new, 0 filled", QT journalled "did not fill", and the shares
+    changed hands seconds later. On the sell side it then sold them again."""
+    try:
+        await client.cancel_order(order_id)
+    except AlpacaError:
+        pass  # already finished, or not cancellable yet: the reads below decide
+    for delay in SETTLE_POLL_SECONDS:
+        await asyncio.sleep(delay)
+        try:
+            order = await client.get_order(order_id)
+        except AlpacaError:
+            continue
+        if _is_settled(order):
+            return order
+    return None
+
+
+def sellable_qty(qty: float) -> float:
     """`qty` rounded DOWN to digits that survive the trip to the broker and back.
 
     Alpaca reports coins to 9 decimals. A float carries only 15 digits for certain,
@@ -130,8 +167,9 @@ def sellable_crypto_qty(qty: float) -> float:
     2026-12-26, about 191,000 times, with the stop long since hit.
 
     What is left behind is worth far less than a cent and reconcile already treats
-    it as nothing."""
-    exact = Decimal(repr(float(qty)))
+    it as nothing. Rounding to 12 decimals first removes the float's own noise, so
+    a 9 that a division returned as 8.999999999999998 is still sold as 9."""
+    exact = Decimal(repr(round(float(qty), 12)))
     whole_digits = max(exact.adjusted() + 1, 0)
     places = max(min(9, 15 - whole_digits), 0)
     return float(exact.quantize(Decimal(1).scaleb(-places), rounding=ROUND_DOWN))
@@ -223,7 +261,9 @@ async def _broker_held_qty(client: AlpacaClient, symbol: str) -> float | None:
     for pos in positions:
         if _norm(pos.get("symbol", "")) == key:
             try:
-                return abs(float(pos.get("qty") or 0))
+                # A SHORT position is negative and holds nothing we could sell.
+                # abs() here would have sold a short of 10 into a short of 20.
+                return max(0.0, float(pos.get("qty") or 0))
             except (TypeError, ValueError):
                 return None
     return 0.0  # the broker holds none of it
@@ -314,28 +354,27 @@ async def open_trade(
             return None
         filled, last_seen = await _await_fill(client, order["id"])
         if not filled:
-            settled = last_seen or {}
-            final = None
             # A DEAD order is finished: an IOC remainder the venue killed, an
-            # expiry, a rejection. It cannot fill later and cannot be cancelled,
-            # so there is nothing to pull and no race to re-check. Anything else
-            # is still working, and that is the case that must be pulled.
-            if settled.get("status") not in DEAD_STATUSES:
-                try:
-                    await client.cancel_order(order["id"])
-                except AlpacaError:
-                    pass
-                # A cancel can race a late fill (a resting order fills
-                # asynchronously): re-check once and adopt whatever actually
-                # filled, so QT's journal matches Alpaca instead of orphaning a
-                # real position that then never shows up in the strategy's
-                # holdings.
-                try:
-                    final = await client.get_order(order["id"])
-                except AlpacaError:
-                    final = None
-                if final and float(final.get("filled_qty") or 0) > 0:
-                    settled = final
+            # expiry, a rejection. Anything else is still working and must be
+            # pulled, and the pull can race a late fill: adopt whatever actually
+            # filled, so QT's journal matches Alpaca instead of orphaning a real
+            # position that then never shows up in the strategy's holdings.
+            final = None if _is_settled(last_seen) else await _cancel_and_settle(client, order["id"])
+            settled = final or last_seen or {}
+            if not _is_settled(settled):
+                # Still undecided. Not "did not fill": that is a guess, and when it
+                # was wrong the account held a position no strategy knew about. An
+                # open row WITHOUT an entry price is the journal's existing way to
+                # say "ordered, not confirmed"; it also blocks a second buy.
+                trade.entry_order_id = order["id"]
+                trade.entry_price = None
+                session.add(trade)
+                session.add(AuditLog(
+                    category="trade",
+                    message=f"[{mode}] BUY {cand.symbol} undecided at the broker — will keep checking",
+                    detail=f"broker status: {settled.get('status') or 'unknown'}",
+                ))
+                return None
             if float(settled.get("filled_qty") or 0) > 0:
                 # Something did fill. An IOC market entry routinely comes back
                 # part-filled — it took what was on the book and the venue
@@ -397,6 +436,154 @@ async def _alert_stuck_exit(session: Session, trade: Trade, attempts: int) -> No
     )
 
 
+async def _finish_exit(session: Session, trade: Trade, exit_price: float, reason: str) -> None:
+    """Close the journal row at `exit_price`, and say so."""
+    trade.exit_price = exit_price
+    trade.exit_at = datetime.now(timezone.utc)
+    trade.exit_reason = reason
+    trade.pnl = round((exit_price - (trade.entry_price or exit_price)) * trade.qty, 2)
+    trade.status = "closed"
+
+    pnl_pct = ((exit_price / trade.entry_price - 1) * 100) if trade.entry_price else 0
+    emoji = ":chart_with_upwards_trend:" if trade.pnl >= 0 else ":chart_with_downwards_trend:"
+    session.add(
+        AuditLog(
+            category="trade",
+            message=f"[{trade.mode}] SELL {trade.qty:g} {trade.symbol} @ ${exit_price:,.4f} "
+            f"→ P&L ${trade.pnl:,.2f} ({pnl_pct:+.2f}%)",
+            detail=reason,
+        )
+    )
+    await notify.slack_cat(
+        session,
+        "trade_confirmations",
+        f"{emoji} *{trade.mode.upper()}* sold {trade.qty:g} × *{trade.symbol}* @ ${exit_price:,.4f} "
+        f"· reason: {reason} · P&L *${trade.pnl:,.2f}* ({pnl_pct:+.2f}%)",
+    )
+
+
+async def _book_partial_exit(
+    session: Session, trade: Trade, order: dict, price: float, reason: str
+) -> None:
+    """A PARTIAL exit. The units are gone from the account whatever our journal
+    says, so the journal follows the account: shrink to the remainder. Left whole,
+    the next tick would order the full size again, the broker would refuse it, and
+    this would repeat every 60 seconds forever."""
+    sold = float(order.get("filled_qty") or 0)
+    sold_price = float(order.get("filled_avg_price") or price)
+    remaining = trade.qty - sold
+    slice_pnl = round((sold_price - (trade.entry_price or sold_price)) * sold, 2)
+    trade.qty = remaining
+    trade.notional = (trade.entry_price or sold_price) * remaining
+    session.add(
+        AuditLog(
+            category="trade",
+            message=f"[{trade.mode}] SELL {trade.symbol} PART-FILLED {sold:g} @ "
+            f"${sold_price:,.4f} — {remaining:g} still held, retrying next cycle",
+            detail=f"realized ${slice_pnl:,.2f} on the part sold; the trade's own "
+            f"P&L will cover the remaining {remaining:g} only. Reason: {reason}",
+        )
+    )
+    await notify.slack_cat(
+        session,
+        "trade_confirmations",
+        f":large_yellow_circle: *{trade.mode.upper()}* part-sold {sold:g} × *{trade.symbol}* @ "
+        f"${sold_price:,.4f} (realized ${slice_pnl:,.2f}); {remaining:g} still held.",
+    )
+
+
+async def _still_undecided(session: Session, client: AlpacaClient, trade: Trade, side: str, order_id: str) -> None:
+    """Ask again for the cancel, and tell someone once if it drags on."""
+    try:
+        await client.cancel_order(order_id)
+    except AlpacaError:
+        pass
+    checks = _undecided_checks.get(trade.id, 0) + 1
+    _undecided_checks[trade.id] = checks
+    if checks == UNDECIDED_ALERT_AFTER:
+        await notify.slack_cat(
+            session,
+            "reconciliation",
+            f":warning: *{trade.mode.upper()}* a {side} order for *{trade.symbol}* has been undecided at Alpaca "
+            f"for {checks} checks. QT will not send another until it is settled.",
+        )
+
+
+async def _settle_pending_entry(session: Session, client: AlpacaClient, trade: Trade) -> bool:
+    """Finish a buy whose outcome was unknown. True once it is a real position."""
+    try:
+        order = await client.get_order(trade.entry_order_id)
+    except AlpacaError:
+        return False
+    if not _is_settled(order):
+        await _still_undecided(session, client, trade, "buy", trade.entry_order_id)
+        return False
+    _undecided_checks.pop(trade.id, None)
+    bought = float(order.get("filled_qty") or 0)
+    if bought <= 0:
+        trade.status = "rejected"
+        trade.entry_reason = f"wanted to buy ({trade.entry_reason}) but the order ended {order.get('status')}, filled 0"
+        return False
+    trade.qty = bought
+    trade.entry_price = float(order.get("filled_avg_price") or 0) or trade.high_water
+    trade.notional = trade.entry_price * bought
+    trade.high_water = trade.entry_price
+    session.add(AuditLog(
+        category="trade",
+        message=f"[{trade.mode}] BUY {bought:g} {trade.symbol} @ ~${trade.entry_price:,.4f}",
+        detail=f"filled after QT stopped waiting; {trade.entry_reason}",
+    ))
+    await notify.slack_cat(
+        session,
+        "trade_confirmations",
+        f":large_green_circle: *{trade.mode.upper()}* bought {bought:g} × *{trade.symbol}* "
+        f"@ ${trade.entry_price:,.4f} (filled late)",
+    )
+    return True
+
+
+async def _settle_pending_exit(session: Session, client: AlpacaClient, trade: Trade) -> bool:
+    """Book a sell whose outcome was unknown. True when the trade is still open
+    and free to be sold again; False while undecided, or once it is closed."""
+    try:
+        order = await client.get_order(trade.exit_order_id)
+    except AlpacaError:
+        return False
+    if not _is_settled(order):
+        await _still_undecided(session, client, trade, "sell", trade.exit_order_id)
+        return False
+    _undecided_checks.pop(trade.id, None)
+    sold = float(order.get("filled_qty") or 0)
+    price = float(order.get("filled_avg_price") or 0) or trade.entry_price or 0.0
+    reason = trade.exit_reason or "earlier sell order, settled late"
+    # Compared with the TRADE, not with what the order asked for: an order for part
+    # of the position that filled completely has still only sold a part.
+    if sold > 0 and sold >= trade.qty * (1 - 1e-9):
+        _exit_attempts.pop(trade.id, None)
+        await _finish_exit(session, trade, price, reason)
+        return False
+    trade.exit_order_id = None
+    trade.exit_reason = ""
+    if sold > 0:
+        await _book_partial_exit(session, trade, order, price, reason)
+    return True
+
+
+async def settle_pending_orders(session: Session, client: AlpacaClient, trades: list[Trade]) -> list[Trade]:
+    """Settle every order left undecided earlier. Returns the trades that are real,
+    open positions with nothing outstanding: the ones safe to act on."""
+    ready = []
+    for trade in trades:
+        if places_orders(trade.mode):
+            if trade.entry_order_id and trade.entry_price is None:
+                if not await _settle_pending_entry(session, client, trade):
+                    continue
+            elif trade.exit_order_id and not await _settle_pending_exit(session, client, trade):
+                continue
+        ready.append(trade)
+    return ready
+
+
 async def close_trade(
     session: Session,
     client: AlpacaClient,
@@ -416,6 +603,10 @@ async def close_trade(
     # open at the broker with no stop and nobody watching it. A live position
     # with no way to close it is the worst single outcome in this codebase.
     if places_orders(trade.mode):
+        if trade.exit_order_id and not await _settle_pending_exit(session, client, trade):
+            # An earlier sell is undecided, or has just turned out to have sold
+            # everything. Either way a second order now would sell it twice.
+            return trade.status == "closed"
         client_order_id = f"qt-x-{uuid.uuid4().hex[:18]}"
         # Exits deliberately do NOT use the IOC that crypto market ENTRIES use.
         # An entry that only half-fills is fine — we journal the half and move on.
@@ -434,35 +625,35 @@ async def close_trade(
         # Never ask for more than the broker can deliver, and never for more
         # than THIS trade's share of it — the broker reports one net position
         # per symbol, so a clamp to the raw held quantity sells whatever the
-        # other strategies still hold. Crypto only: the routine shortfall is the
-        # fee-in-kind haircut (see _broker_held_qty), and stock quantities are
-        # whole shares that the journal already matches.
+        # other strategies still hold. Stocks too: "the journal already matches"
+        # was assumed for them and was wrong eight times, and whole shares sold
+        # beyond what is held open a SHORT position.
         sell_qty = trade.qty
-        if trade.asset_class == "crypto":
+        held = await _broker_held_qty(client, trade.symbol)
+        if held is not None:
+            # `held` is the whole symbol's position — every strategy's units
+            # in one number. Take only this trade's share of it.
+            mine = attributable_qty(trade.qty, _sibling_open_qty(session, trade), held)
+            sell_qty = sellable_qty(min(sell_qty, mine))
+        if held is not None and trade.asset_class == "crypto":
             from qt.services.reconcile import CRYPTO_FEE_IN_KIND_MAX_PCT
 
-            held = await _broker_held_qty(client, trade.symbol)
-            if held is not None:
-                # `held` is the whole symbol's position — every strategy's coins
-                # in one number. Take only this trade's share of it.
-                mine = attributable_qty(trade.qty, _sibling_open_qty(session, trade), held)
-                sell_qty = sellable_crypto_qty(min(sell_qty, mine))
-                shortfall_pct = (trade.qty - sell_qty) / trade.qty * 100 if trade.qty else 0.0
-                if 0 < shortfall_pct <= CRYPTO_FEE_IN_KIND_MAX_PCT:
-                    # Inside the fee band this IS the fee, and reconcile would
-                    # make exactly this correction on its next pass. Doing it
-                    # here keeps the P&L honest about what we actually sold.
-                    # A LARGER gap is left alone: reconcile deliberately never
-                    # auto-corrects unexplained drift, and neither do we — we
-                    # simply refuse to order more than exists.
-                    #
-                    # Aligned to SELL_QTY, not to `held`. With a sibling trade on
-                    # the same symbol `held` is both lots, so writing it here
-                    # would inflate this trade's journal to the other one's coins
-                    # as well — the same confusion this whole block now fixes,
-                    # arriving by the back door.
-                    trade.qty = sell_qty
-                    trade.notional = (trade.entry_price or price) * sell_qty
+            shortfall_pct = (trade.qty - sell_qty) / trade.qty * 100 if trade.qty else 0.0
+            if 0 < shortfall_pct <= CRYPTO_FEE_IN_KIND_MAX_PCT:
+                # Inside the fee band this IS the fee, and reconcile would
+                # make exactly this correction on its next pass. Doing it
+                # here keeps the P&L honest about what we actually sold.
+                # A LARGER gap is left alone: reconcile deliberately never
+                # auto-corrects unexplained drift, and neither do we — we
+                # simply refuse to order more than exists.
+                #
+                # Aligned to SELL_QTY, not to `held`. With a sibling trade on
+                # the same symbol `held` is both lots, so writing it here
+                # would inflate this trade's journal to the other one's coins
+                # as well — the same confusion this whole block now fixes,
+                # arriving by the back door.
+                trade.qty = sell_qty
+                trade.notional = (trade.entry_price or price) * sell_qty
 
         # An order the broker must reject is not worth placing. Below the
         # minimum there is nothing to retry INTO, so this is the give-up branch
@@ -521,54 +712,27 @@ async def close_trade(
             return False
         filled, last_seen = await _await_fill(client, order["id"])
         if not filled:
-            settled = last_seen or {}
-            final = None
-            # Mirrors open_trade: a DEAD order is finished and cannot be
-            # cancelled, anything else is still working and must be pulled — and
-            # a cancel can race a fill, so re-read afterwards. open_trade has
-            # adopted that late fill since the RENDER incident; the EXIT side
-            # never did, and threw away the answer it had just paid for.
-            if settled.get("status") not in DEAD_STATUSES:
-                try:
-                    await client.cancel_order(order["id"])
-                except AlpacaError:
-                    pass
-                try:
-                    final = await client.get_order(order["id"])
-                except AlpacaError:
-                    final = None
-                if final and float(final.get("filled_qty") or 0) > 0:
-                    settled = final
+            # Mirrors open_trade: a DEAD order is finished, anything else must be
+            # pulled, and what counts is what it says once it IS finished.
+            settled = last_seen if _is_settled(last_seen) else await _cancel_and_settle(client, order["id"])
+            if settled is None:
+                trade.exit_order_id = order["id"]
+                trade.exit_reason = reason
+                _exit_attempts[trade.id] = attempts + 1
+                session.add(AuditLog(
+                    category="trade",
+                    message=f"[{trade.mode}] SELL {trade.symbol} undecided at the broker — "
+                    "no second order until it is settled",
+                    detail=f"broker status: {(last_seen or {}).get('status') or 'unknown'}",
+                ))
+                await _alert_stuck_exit(session, trade, attempts + 1)
+                return False
             sold = float(settled.get("filled_qty") or 0)
             if sold >= sell_qty - 1e-9 and sold > 0:
                 filled = settled  # it completed after all — book it as an exit
             elif sold > 0:
-                # A PARTIAL exit. The units are gone from the account whatever
-                # our journal says, so the journal follows the account: shrink to
-                # the remainder. Left whole, the next tick would order the full
-                # size again, the broker would refuse it for want of coins, and
-                # this would repeat every 60 seconds forever.
-                sold_price = float(settled.get("filled_avg_price") or price)
-                remaining = trade.qty - sold
-                slice_pnl = round((sold_price - (trade.entry_price or sold_price)) * sold, 2)
-                trade.qty = remaining
-                trade.notional = (trade.entry_price or sold_price) * remaining
+                await _book_partial_exit(session, trade, settled, price, reason)
                 _exit_attempts[trade.id] = attempts + 1
-                session.add(
-                    AuditLog(
-                        category="trade",
-                        message=f"[{trade.mode}] SELL {trade.symbol} PART-FILLED {sold:g} @ "
-                        f"${sold_price:,.4f} — {remaining:g} still held, retrying next cycle",
-                        detail=f"realized ${slice_pnl:,.2f} on the part sold; the trade's own "
-                        f"P&L will cover the remaining {remaining:g} only. Reason: {reason}",
-                    )
-                )
-                await notify.slack_cat(
-                    session,
-                    "trade_confirmations",
-                    f":large_yellow_circle: *{trade.mode.upper()}* part-sold {sold:g} × *{trade.symbol}* @ "
-                    f"${sold_price:,.4f} (realized ${slice_pnl:,.2f}); {remaining:g} still held.",
-                )
                 return False
             else:
                 _exit_attempts[trade.id] = attempts + 1
@@ -592,26 +756,5 @@ async def close_trade(
         if actually_sold and actually_sold < trade.qty:
             trade.qty = actually_sold
 
-    trade.exit_price = exit_price
-    trade.exit_at = datetime.now(timezone.utc)
-    trade.exit_reason = reason
-    trade.pnl = round((exit_price - (trade.entry_price or exit_price)) * trade.qty, 2)
-    trade.status = "closed"
-
-    pnl_pct = ((exit_price / trade.entry_price - 1) * 100) if trade.entry_price else 0
-    emoji = ":chart_with_upwards_trend:" if trade.pnl >= 0 else ":chart_with_downwards_trend:"
-    session.add(
-        AuditLog(
-            category="trade",
-            message=f"[{trade.mode}] SELL {trade.qty:g} {trade.symbol} @ ${exit_price:,.4f} "
-            f"→ P&L ${trade.pnl:,.2f} ({pnl_pct:+.2f}%)",
-            detail=reason,
-        )
-    )
-    await notify.slack_cat(
-        session,
-        "trade_confirmations",
-        f"{emoji} *{trade.mode.upper()}* sold {trade.qty:g} × *{trade.symbol}* @ ${exit_price:,.4f} "
-        f"· reason: {reason} · P&L *${trade.pnl:,.2f}* ({pnl_pct:+.2f}%)",
-    )
+    await _finish_exit(session, trade, exit_price, reason)
     return True
